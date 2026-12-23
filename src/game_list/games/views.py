@@ -3,7 +3,8 @@
 from typing import TYPE_CHECKING, Any, Self, cast
 
 from django.db import transaction
-from django.db.models import Count
+from django.db.models import Count, F, Window
+from django.db.models.functions import RowNumber
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from drf_spectacular.types import OpenApiTypes
@@ -35,6 +36,7 @@ from game_list.games.filters import (
     PlayerPerspectiveFilterSet,
     StoreMappingFilterSet,
     TranslationSuggestionFilterSet,
+    tracked_games,
 )
 from game_list.games.models import (
     Company,
@@ -79,6 +81,7 @@ from game_list.games.serializers import (
     GenreSerializer,
     PlatformSerializer,
     PlayerPerspectiveSerializer,
+    ReleaseCalendarGameSerializer,
     ReleaseCalendarQuerySerializer,
     StoreImportRequestSerializer,
     StoreImportResponseSerializer,
@@ -105,7 +108,6 @@ from game_list.notifications.utils import notify_send
 from game_list.users.models import User
 
 if TYPE_CHECKING:
-    import datetime as dt
 
     from django.db.models import QuerySet
     from rest_framework.request import Request
@@ -255,8 +257,21 @@ class GameFollowViewSet(
                 description="Filter by game ID.",
             ),
             OpenApiParameter(
+                name="games",
+                description="Filter by several game IDs, separated by commas (e.g. `games=1,2,3`).",
+                type=OpenApiTypes.STR,
+            ),
+            OpenApiParameter(
                 name="user",
                 description="Filter by user ID.",
+            ),
+            OpenApiParameter(
+                name="friends",
+                description=(
+                    "Set to true to list only entries of the authenticated user's friends. "
+                    "Anonymous visitors get an empty list."
+                ),
+                type=OpenApiTypes.BOOL,
             ),
             OpenApiParameter(
                 name="title",
@@ -1178,8 +1193,17 @@ class StoreMappingViewSet(GenericViewSet[StoreMapping], ListModelMixin, Retrieve
                     "Order results by field. "
                     "Accepted values: rank_position, -rank_position, popularity, -popularity, "
                     "release_date, -release_date, created_at, -created_at. "
-                    "Prefix with '-' for descending."
+                    "Prefix with '-' for descending. rank_position and popularity are ranks: 1 is the best. "
+                    "Games without a value always come last."
                 ),
+            ),
+            OpenApiParameter(
+                name="tracked",
+                description=(
+                    "Set to true to list only games the authenticated user follows or has on their list as "
+                    "Plan to Play. Anonymous visitors get an empty list."
+                ),
+                type=OpenApiTypes.BOOL,
             ),
         ],
     ),
@@ -1202,7 +1226,7 @@ class GameViewSet(ReadOnlyModelViewSet[Game]):
     def get_queryset(self: Self) -> QuerySet[Game]:
         """Get the queryset for the Game model."""
         queryset = super().get_queryset()
-        if self.action == "list":
+        if self.action in ("list", "release_calendar"):
             return queryset.select_related("stats", "game_status", "game_type")
 
         return queryset.select_related(
@@ -1229,9 +1253,11 @@ class GameViewSet(ReadOnlyModelViewSet[Game]):
 
     def get_serializer_class(
         self: Self,
-    ) -> type[GameSerializer | GameSimpleListSerializer]:
+    ) -> type[GameSerializer | GameSimpleListSerializer | ReleaseCalendarGameSerializer]:
         """Get the serializer class for the Game model."""
-        if self.action in ("list", "release_calendar"):
+        if self.action == "release_calendar":
+            return ReleaseCalendarGameSerializer
+        if self.action == "list":
             return GameSimpleListSerializer
         return GameSerializer
 
@@ -1240,11 +1266,12 @@ class GameViewSet(ReadOnlyModelViewSet[Game]):
             "Return all games releasing within a specified date range, grouped by day. "
             "Both `start_date` and `end_date` are required; the range must span at most 31 days. "
             "Up to 3 games per day are included in the response, ordered by release date and "
-            "then by descending popularity. Returns an empty list if no games fall in the range."
+            "then from the most to the least popular; `day_total` tells how many games release that day in total. "
+            "Returns an empty list if no games fall in the range."
         ),
         request=None,
         parameters=[ReleaseCalendarQuerySerializer],
-        responses={200: GameSimpleListSerializer(many=True), 400: None},
+        responses={200: ReleaseCalendarGameSerializer(many=True), 400: None},
     )
     @action(
         detail=False,
@@ -1268,29 +1295,24 @@ class GameViewSet(ReadOnlyModelViewSet[Game]):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        queryset = (
-            self.get_queryset()
-            .filter(release_date__range=(start_date, end_date))
-            .order_by("release_date", "-stats__popularity")
+        queryset = self.get_queryset()
+        if query_serializer.validated_data["tracked"]:
+            queryset = tracked_games(queryset, request.user)
+
+        # `popularity` is a rank, so the most popular game has the lowest number.
+        by_popularity = (F("stats__popularity").asc(nulls_last=True), "pk")
+        games = (
+            queryset.filter(release_date__range=(start_date, end_date))
+            .annotate(
+                day_total=Window(Count("pk"), partition_by="release_date"),
+                day_position=Window(RowNumber(), partition_by="release_date", order_by=by_popularity),
+            )
+            .filter(day_position__lte=MAX_GAMES_PER_DAY_IN_CALENDAR)
+            .order_by("release_date", "day_position")
+            .prefetch_related("platforms")
         )
 
-        grouped_games: dict[dt.date, list[Game]] = {}
-        for game in queryset:
-            release_date = game.release_date
-            if release_date is None:
-                continue
-
-            if release_date not in grouped_games:
-                grouped_games[release_date] = []
-
-            if len(grouped_games[release_date]) < MAX_GAMES_PER_DAY_IN_CALENDAR:
-                grouped_games[release_date].append(game)
-
-        final_games = []
-        for date_games in grouped_games.values():
-            final_games.extend(date_games)
-
-        serializer = self.get_serializer(final_games, many=True)
+        serializer = self.get_serializer(games, many=True)
         return Response(serializer.data)
 
 

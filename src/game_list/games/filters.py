@@ -1,12 +1,13 @@
 """Filters for game related data."""
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from django.db.models import F, OuterRef, Q, QuerySet, Subquery, Value
 from django.db.models.functions import Coalesce, NullIf
 from django_filters import rest_framework as filters
 from modeltranslation.utils import build_localized_fieldname, get_language
 
+from game_list.friendships.models import Friendship
 from game_list.game_list.filters import BaseLookupFilterSet, BilingualModelMultipleChoiceFilter
 from game_list.games.models import (
     Company,
@@ -30,6 +31,11 @@ from game_list.games.models import (
     TranslationSuggestion,
 )
 from game_list.games.search import filter_queryset_by_title
+
+if TYPE_CHECKING:
+    from django.contrib.auth.models import AnonymousUser
+
+    from game_list.users.models import User
 
 
 class CompanyFilterSet(BaseLookupFilterSet):
@@ -69,12 +75,18 @@ def _game_title_sort_key() -> Coalesce:
     return Coalesce(NullIf(localized_title, Value("")), F("game__title_en"))
 
 
+class NumberInFilter(filters.BaseInFilter, filters.NumberFilter):
+    """Match any of several comma-separated numbers."""
+
+
 class GameListFilterSet(filters.FilterSet):
     """FilterSet for game list model."""
 
     status = filters.MultipleChoiceFilter(choices=GameListStatus.choices)
     game = filters.NumberFilter(field_name="game__id")
+    games = NumberInFilter(field_name="game_id", lookup_expr="in")
     user = filters.NumberFilter(field_name="user__id")
+    friends = filters.BooleanFilter(method="filter_friends")
 
     title = filters.CharFilter(method="filter_title")
     release_date = filters.DateFromToRangeFilter(field_name="game__release_date")
@@ -117,6 +129,20 @@ class GameListFilterSet(filters.FilterSet):
         queryset=ExternalGameSource.objects.all(),
     )
 
+    def filter_friends(
+        self,
+        queryset: QuerySet[Any],
+        _name: str,
+        value: bool,  # noqa: FBT001
+    ) -> QuerySet[Any]:
+        """Keep only entries of the requesting user's friends. Anonymous visitors have none."""
+        if not value:
+            return queryset
+        user = self.request.user
+        if not user.is_authenticated:
+            return queryset.none()
+        return queryset.filter(user_id__in=Friendship.objects.filter(user=user).values("friend_id"))
+
     def filter_title(self, queryset: QuerySet[Any], _name: str, value: str) -> QuerySet[Any]:
         """Filter by game title using fuzzy matching, best match first."""
         return filter_queryset_by_title(queryset, value, game_field="game__")
@@ -139,24 +165,30 @@ class GameListFilterSet(filters.FilterSet):
             ("title", "title"),
             ("created_at", "created_at"),
             ("last_modified_at", "last_modified_at"),
+            ("playtime", "playtime"),
+            ("started_at", "started_at"),
+            ("completed_at", "completed_at"),
         ),
         method="filter_ordering",
     )
 
     def filter_ordering(self, queryset: QuerySet[Any], _name: str, value: list[str]) -> QuerySet[Any]:
-        """Order by the requested `score`, `title`, `created_at` and/or `last_modified_at` keys, in the order given.
+        """Order by the requested keys, in the order given.
 
         `created_at` is when the entry was added to the list, `last_modified_at` when it was last edited.
 
-        Unscored entries always come last, whatever the score direction. Unless `title` is itself requested, ties are
-        broken by game title A-Z; `id` is always the last key, so pages stay stable. An explicit ordering replaces
-        the best-match-first order of the `title` filter.
+        Entries without a score, playtime or date always come last, whatever the direction. Unless `title` is itself
+        requested, ties are broken by game title A-Z; `id` is always the last key, so pages stay stable. An explicit
+        ordering replaces the best-match-first order of the `title` filter.
         """
         sort_keys: dict[str, F | Coalesce] = {
             "score": F("score"),
             "title": _game_title_sort_key(),
             "created_at": F("created_at"),
             "last_modified_at": F("last_modified_at"),
+            "playtime": F("playtime"),
+            "started_at": F("started_at"),
+            "completed_at": F("completed_at"),
         }
         ordering = []
         for term in value:
@@ -235,10 +267,20 @@ class GameReviewFilterSet(filters.FilterSet):
         )
 
 
+def tracked_games(queryset: QuerySet[Any], user: User | AnonymousUser) -> QuerySet[Any]:
+    """Keep only games the user follows or has on their list as Plan to Play. Anonymous visitors track none."""
+    if not user.is_authenticated:
+        return queryset.none()
+    planned = GameList.objects.filter(user=user, status=GameListStatus.PLAN_TO_PLAY).values("game_id")
+    followed = GameFollow.objects.filter(user=user).values("game_id")
+    return queryset.filter(Q(pk__in=planned) | Q(pk__in=followed))
+
+
 class GameFilterSet(filters.FilterSet):
     """FilterSet for game model."""
 
     title = filters.CharFilter(method="filter_title")
+    tracked = filters.BooleanFilter(method="filter_tracked")
     release_date = filters.DateFromToRangeFilter()
     publisher = filters.CharFilter(method="filter_publisher")
     developer = filters.CharFilter(method="filter_developer")
@@ -283,6 +325,15 @@ class GameFilterSet(filters.FilterSet):
         """Filter by game title using fuzzy matching, best match first."""
         return filter_queryset_by_title(queryset, value)
 
+    def filter_tracked(
+        self,
+        queryset: QuerySet[Any],
+        _name: str,
+        value: bool,  # noqa: FBT001
+    ) -> QuerySet[Any]:
+        """Keep only games the requesting user follows or plans to play."""
+        return tracked_games(queryset, self.request.user) if value else queryset
+
     def filter_publisher(self, queryset: QuerySet[Any], _name: str, value: str) -> QuerySet[Any]:
         """Filter by publisher name in English or Polish."""
         return queryset.filter(Q(publisher__name_en__icontains=value) | Q(publisher__name_pl__icontains=value))
@@ -298,7 +349,26 @@ class GameFilterSet(filters.FilterSet):
             ("stats__popularity", "popularity"),
             ("release_date", "release_date"),
         ),
+        method="filter_ordering",
     )
+
+    def filter_ordering(self, queryset: QuerySet[Any], _name: str, value: list[str]) -> QuerySet[Any]:
+        """Order by the requested keys, in the order given.
+
+        Games without a value (no rank, no release date) always come last, whatever the direction. `id` is always
+        the last key, so pages stay stable.
+        """
+        sort_fields = {
+            "created_at": "created_at",
+            "rank_position": "stats__rank_position",
+            "popularity": "stats__popularity",
+            "release_date": "release_date",
+        }
+        ordering = []
+        for term in value:
+            key = F(sort_fields[term.removeprefix("-")])
+            ordering.append(key.desc(nulls_last=True) if term.startswith("-") else key.asc(nulls_last=True))
+        return queryset.order_by(*ordering, "id")
 
     class Meta:
         """Meta class for GameFilterSet."""

@@ -390,6 +390,25 @@ class GameSimpleListSerializer(serializers.ModelSerializer[Game]):
         )
 
 
+class ReleaseCalendarGameSerializer(GameSimpleListSerializer):
+    """A game in the release calendar, with what a calendar day needs to show."""
+
+    platforms = serializers.SerializerMethodField(help_text="Short names of the game's platforms.")
+    day_total = serializers.IntegerField(
+        read_only=True,
+        help_text="How many games release on the same day, including those left out of the response.",
+    )
+
+    class Meta(GameSimpleListSerializer.Meta):
+        """Meta data for the release calendar game serializer."""
+
+        fields = (*GameSimpleListSerializer.Meta.fields, "platforms", "day_total")  # type: ignore[assignment]
+
+    def get_platforms(self: Self, instance: Game) -> list[str]:
+        """Return platform abbreviations, falling back to the full name."""
+        return sorted(platform.abbreviation or platform.name for platform in instance.platforms.all())
+
+
 class GameVideoSerializer(serializers.Serializer[Any]):
     """A serializer for a YouTube video of a game."""
 
@@ -474,6 +493,11 @@ class ReleaseCalendarQuerySerializer(serializers.Serializer[Any]):
     end_date = serializers.DateField(
         required=True,
         help_text="End date of the release date range (YYYY-MM-DD). Must be at most 31 days after start_date.",
+    )
+    tracked = serializers.BooleanField(
+        required=False,
+        default=False,
+        help_text="Only games the authenticated user follows or has on their list as Plan to Play.",
     )
 
 

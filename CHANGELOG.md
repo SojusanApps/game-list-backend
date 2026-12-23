@@ -2,6 +2,17 @@
 
 > Date format is DD.MM.YYYY.
 
+## v. [6.3.0] - 23.12.2026
+
+* Fixed the `title` filter of `GET /games/` and `GET /game-lists/`: equally good matches came back in a random order, so pages repeated some games and left others out. Ties are now decided by game type (main games before DLCs, mods and bundles), members count, title length and ID.
+* The `title` filter now understands common series abbreviations and both numeral notations, e.g. `gta 5` finds "Grand Theft Auto V".
+* Games nobody scored no longer get a `rank_position`, and games on nobody's list no longer get a `popularity` (both are returned as `0`). `rank_position` is now based on a weighted average, so a game with a single 10 does not outrank games many people scored highly. Run `just recalculate_stats` after the update, or wait for the nightly task.
+* `ordering` of `GET /games/` always puts games without a value last and breaks ties by ID.
+* Fixed `GET /games/release-calendar/` picking the least popular games of each day instead of the most popular ones. Each game now also has `platforms` (short names) and `day_total` (how many games release that day in total).
+* Added the `tracked` parameter to `GET /games/` and `GET /games/release-calendar/`: only games the authenticated user follows or plans to play.
+* Added the `games` (several game IDs, comma-separated) and `friends` (only entries of the authenticated user's friends) parameters to `GET /game-lists/`.
+* Added `playtime`, `started_at` and `completed_at` to the `ordering` parameter of `GET /game-lists/`. Entries without a value always come last.
+
 ## v. [6.2.1] - 23.12.2026
 
 * Updated dependencies.
