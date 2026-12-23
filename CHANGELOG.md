@@ -2,6 +2,10 @@
 
 > Date format is DD.MM.YYYY.
 
+## v. [6.2.1] - 23.12.2026
+
+* Updated dependencies.
+
 ## v. [6.2.0] - 04.11.2026
 
 * Added `videos` to the game detail (`GET /games/{id}/`): the YouTube videos IGDB lists for the game, as `{name, video_id}` objects in IGDB's order. They are filled by the IGDB import (videos without a `video_id` are skipped) and replaced on every import; existing games get them on their next import.
