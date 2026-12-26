@@ -13,7 +13,7 @@ from game_list.collections.models import (
     CollectionVisibility,
     Tier,
 )
-from game_list.games.models import Game
+from game_list.games.models import Game, GameType
 from game_list.moderation.masking import mask_if_moderated
 from game_list.users.models import User
 from game_list.users.serializers import UserSerializer
@@ -22,11 +22,13 @@ from game_list.users.serializers import UserSerializer
 class CollectionItemGameSerializer(serializers.ModelSerializer[Game]):
     """A simple serializer for the Game model used in collection items."""
 
+    game_type: serializers.SlugRelatedField[GameType] = serializers.SlugRelatedField(read_only=True, slug_field="type")
+
     class Meta:
         """Meta data for the collection item game serializer."""
 
         model = Game
-        fields = ("id", "title", "cover_image_id", "slug")
+        fields = ("id", "title", "cover_image_id", "slug", "release_date", "game_type", "average_score")
 
 
 class CollectionItemSerializer(serializers.ModelSerializer[CollectionItem]):

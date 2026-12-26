@@ -39,6 +39,7 @@ from game_list.collections.serializers import (
     CollectionSerializer,
 )
 from game_list.friendships.models import Friendship
+from game_list.games.openapi import RELATED_GAME_FILTER_PARAMETERS
 
 if TYPE_CHECKING:
     from django.db.models import QuerySet
@@ -190,7 +191,12 @@ class CollectionViewSet(ModelViewSet[Collection]):
         ).distinct()
 
         if self.action == "retrieve":
-            return queryset.select_related("user").prefetch_related("collaborators", "items", "items__game")
+            return queryset.select_related("user").prefetch_related(
+                "collaborators",
+                "items",
+                "items__game__stats",
+                "items__game__game_type",
+            )
         return queryset.select_related("user").prefetch_related("collaborators")
 
     def get_serializer_class(
@@ -603,12 +609,17 @@ class CollectionViewSet(ModelViewSet[Collection]):
                 name="added_by",
                 description="Filter by the user ID who added the item to the collection.",
             ),
+            *RELATED_GAME_FILTER_PARAMETERS,
             OpenApiParameter(
                 name="ordering",
                 description=(
                     "Order results by field. "
-                    "Accepted values: order, -order, created_at, -created_at, tier, -tier. "
-                    "Prefix with '-' for descending order."
+                    "Accepted values: order, -order, created_at, -created_at, tier, -tier, title, -title, "
+                    "release_date, -release_date, rank_position, -rank_position, my_score, -my_score. "
+                    "Prefix with '-' for descending order. rank_position is a rank: 1 is the best. "
+                    "my_score is the authenticated user's own score for the game. "
+                    "Items without a value always come last; ties keep the collection's order. "
+                    "An explicit ordering replaces the best-match-first order of the `title` filter."
                 ),
             ),
         ],
@@ -652,7 +663,7 @@ class CollectionItemViewSet(ModelViewSet[CollectionItem]):
         Users can only see items from collections they can access.
         Items are ordered by the 'order' field (ascending, lowest first).
         """
-        queryset = super().get_queryset().select_related("collection", "game", "added_by")
+        queryset = super().get_queryset().select_related("collection", "game__stats", "game__game_type", "added_by")
         user = self.request.user
 
         if not user.is_authenticated:

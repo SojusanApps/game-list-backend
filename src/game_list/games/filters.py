@@ -66,10 +66,10 @@ class GameFollowFilterSet(filters.FilterSet):
         )
 
 
-def _game_title_sort_key() -> Coalesce:
+def game_title_sort_key() -> Coalesce:
     """Return the related game's title in the active language, falling back to English when it is blank.
 
-    `GameList` querysets aren't rewritten by modeltranslation, so the language column is picked explicitly.
+    Only `Game` querysets are rewritten by modeltranslation, so the language column is picked explicitly.
     This mirrors what `Game.title` resolves to in the serializer.
     """
     localized_title = F(f"game__{build_localized_fieldname('title', get_language())}")
@@ -80,14 +80,8 @@ class NumberInFilter(filters.BaseInFilter, filters.NumberFilter):
     """Match any of several comma-separated numbers."""
 
 
-class GameListFilterSet(filters.FilterSet):
-    """FilterSet for game list model."""
-
-    status = filters.MultipleChoiceFilter(choices=GameListStatus.choices)
-    game = filters.NumberFilter(field_name="game__id")
-    games = NumberInFilter(field_name="game_id", lookup_expr="in")
-    user = filters.NumberFilter(field_name="user__id")
-    friends = filters.BooleanFilter(method="filter_friends")
+class RelatedGameFilterSet(filters.FilterSet):
+    """The game filters for models that point at a game with a `game` foreign key, such as a list entry."""
 
     title = filters.CharFilter(method="filter_title")
     release_date = filters.DateFromToRangeFilter(field_name="game__release_date")
@@ -130,20 +124,6 @@ class GameListFilterSet(filters.FilterSet):
         queryset=ExternalGameSource.objects.all(),
     )
 
-    def filter_friends(
-        self,
-        queryset: QuerySet[Any],
-        _name: str,
-        value: bool,  # noqa: FBT001
-    ) -> QuerySet[Any]:
-        """Keep only entries of the requesting user's friends. Anonymous visitors have none."""
-        if not value:
-            return queryset
-        user = self.request.user
-        if not user.is_authenticated:
-            return queryset.none()
-        return queryset.filter(user_id__in=Friendship.objects.filter(user=user).values("friend_id"))
-
     def filter_title(self, queryset: QuerySet[Any], _name: str, value: str) -> QuerySet[Any]:
         """Filter by game title using fuzzy matching, best match first."""
         return filter_queryset_by_title(queryset, value, game_field="game__")
@@ -159,6 +139,30 @@ class GameListFilterSet(filters.FilterSet):
         return queryset.filter(
             Q(game__developer__name_en__icontains=value) | Q(game__developer__name_pl__icontains=value),
         )
+
+
+class GameListFilterSet(RelatedGameFilterSet):
+    """FilterSet for game list model."""
+
+    status = filters.MultipleChoiceFilter(choices=GameListStatus.choices)
+    game = filters.NumberFilter(field_name="game__id")
+    games = NumberInFilter(field_name="game_id", lookup_expr="in")
+    user = filters.NumberFilter(field_name="user__id")
+    friends = filters.BooleanFilter(method="filter_friends")
+
+    def filter_friends(
+        self,
+        queryset: QuerySet[Any],
+        _name: str,
+        value: bool,  # noqa: FBT001
+    ) -> QuerySet[Any]:
+        """Keep only entries of the requesting user's friends. Anonymous visitors have none."""
+        if not value:
+            return queryset
+        user = self.request.user
+        if not user.is_authenticated:
+            return queryset.none()
+        return queryset.filter(user_id__in=Friendship.objects.filter(user=user).values("friend_id"))
 
     ordering = filters.OrderingFilter(
         fields=(
@@ -184,7 +188,7 @@ class GameListFilterSet(filters.FilterSet):
         """
         sort_keys: dict[str, F | Coalesce] = {
             "score": F("score"),
-            "title": _game_title_sort_key(),
+            "title": game_title_sort_key(),
             "created_at": F("created_at"),
             "last_modified_at": F("last_modified_at"),
             "playtime": F("playtime"),

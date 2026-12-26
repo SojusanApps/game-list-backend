@@ -13,6 +13,8 @@
 * Added the `tracked` parameter to `GET /games/` and `GET /games/release-calendar/`: only games the authenticated user follows or plans to play.
 * Added the `games` (several game IDs, comma-separated) and `friends` (only entries of the authenticated user's friends) parameters to `GET /game-lists/`.
 * Added `playtime`, `started_at` and `completed_at` to the `ordering` parameter of `GET /game-lists/`. Entries without a value always come last.
+* `GET /collection/collection-items/` now accepts the same game filters as `GET /game-lists/` (`title`, `release_date_after`, `release_date_before`, `publisher`, `developer`, `genres`, `platforms`, `game_type`, `game_status`, `game_engines`, `game_modes`, `player_perspectives`, `external_games`), and can be ordered by `title`, `release_date`, `rank_position` and `my_score` (the authenticated user's own score). Items without a value always come last, also for `-order`, and ties keep the collection's order.
+* Added `release_date`, `game_type` and `average_score` to the `game` of a collection item.
 
 ## v. [6.2.1] - 23.12.2026
 
