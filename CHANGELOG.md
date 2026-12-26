@@ -15,6 +15,8 @@
 * Added `playtime`, `started_at` and `completed_at` to the `ordering` parameter of `GET /game-lists/`. Entries without a value always come last.
 * `GET /collection/collection-items/` now accepts the same game filters as `GET /game-lists/` (`title`, `release_date_after`, `release_date_before`, `publisher`, `developer`, `genres`, `platforms`, `game_type`, `game_status`, `game_engines`, `game_modes`, `player_perspectives`, `external_games`), and can be ordered by `title`, `release_date`, `rank_position` and `my_score` (the authenticated user's own score). Items without a value always come last, also for `-order`, and ties keep the collection's order.
 * Added `release_date`, `game_type` and `average_score` to the `game` of a collection item.
+* Added `rank` to `GET /collection/collection-items/`: the 1-based place of the item within its collection and tier. It does not depend on the filters or ordering of the list.
+* Fixed moving a collection item to a given position. An item dropped between two items with the same order went to the end, and after a bulk reorder an item moved to the top landed second. When there is no room between the neighbors, the items are now renumbered. Two games added at the same moment no longer get the same order.
 
 ## v. [6.2.1] - 23.12.2026
 

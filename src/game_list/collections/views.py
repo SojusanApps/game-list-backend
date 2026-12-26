@@ -3,6 +3,7 @@
 from decimal import Decimal
 from typing import TYPE_CHECKING, Self, cast
 
+from django.db import transaction
 from django.db.models import BooleanField, Exists, F, Max, OuterRef, Q, Value
 from django.utils.translation import gettext_lazy as _
 from drf_spectacular.types import OpenApiTypes
@@ -28,6 +29,7 @@ from game_list.collections.permissions import (
     CollectionPermission,
     IsCollectionOwnerOrCollaborator,
 )
+from game_list.collections.ranks import item_rank
 from game_list.collections.serializers import (
     CollectionCreateSerializer,
     CollectionDetailSerializer,
@@ -46,6 +48,14 @@ if TYPE_CHECKING:
     from rest_framework.request import Request
 
     from game_list.users.models import User
+
+# The smallest difference between two values of `CollectionItem.order`.
+_ORDER_STEP = Decimal("0.0000000001")
+
+
+def _lock_collection(collection: Collection) -> None:
+    """Make other changes to the order of the collection's items wait until the current transaction ends."""
+    Collection.objects.select_for_update().get(pk=collection.pk)
 
 
 @extend_schema_view(
@@ -220,7 +230,11 @@ class CollectionViewSet(ModelViewSet[Collection]):
         tier: str = "",
         exclude_item: CollectionItem | None = None,
     ) -> Decimal:
-        """Calculate fractional order for an item at the given position.
+        """Calculate the order value that puts an item at the given position.
+
+        Normally that is the midpoint between the two neighbors and nothing else changes. When no value fits between
+        them (equal or missing values, or a gap used up by earlier moves), the other items are renumbered first. Call
+        it in a transaction that holds the lock from `_lock_collection`.
 
         Args:
             collection: The collection containing the items
@@ -231,49 +245,26 @@ class CollectionViewSet(ModelViewSet[Collection]):
         Returns:
             Decimal: The calculated fractional order value
         """
-        items = CollectionItem.objects.filter(
-            collection=collection,
-            tier=tier,
-        )
-
-        # Exclude the item being moved to get the correct target position
+        queryset = CollectionItem.objects.filter(collection=collection, tier=tier)
         if exclude_item:
-            items = items.exclude(id=exclude_item.id)
+            queryset = queryset.exclude(id=exclude_item.id)
+        items = list(queryset.order_by(F("order").asc(nulls_last=True), "id"))
+        position = min(position, len(items))
 
-        items = items.order_by("order", "id")
+        lower = items[position - 1].order if position > 0 else Decimal(0)
+        if lower is not None:
+            if position == len(items):
+                return lower + 1
+            upper = items[position].order
+            if upper is not None:
+                midpoint = ((lower + upper) / 2).quantize(_ORDER_STEP)
+                if lower < midpoint < upper:
+                    return midpoint
 
-        items_list = list(items)
-        total_items = len(items_list)
-
-        # Position at beginning
-        if position == 0:
-            if total_items == 0:
-                return Decimal("1.0")
-            first_order = items_list[0].order or Decimal("1.0")
-            return first_order / Decimal("2.0")
-
-        # Position at or beyond end
-        if position >= total_items:
-            if total_items == 0:
-                return Decimal("1.0")
-            last_order = items_list[-1].order or Decimal("1.0")
-            return last_order + Decimal("1.0")
-
-        # Position in the middle - between two items
-        prev_item = items_list[position - 1]
-        next_item = items_list[position]
-
-        prev_order = prev_item.order or Decimal("1.0")
-        next_order = next_item.order or Decimal("2.0")
-
-        # If orders are equal (e.g., due to data inconsistencies), avoid returning
-        # a duplicate midpoint by falling back to appending at the end.
-        if prev_order == next_order:
-            last_order = items_list[-1].order or Decimal("1.0")
-            return last_order + Decimal("1.0")
-
-        # Calculate midpoint
-        return (prev_order + next_order) / Decimal("2.0")
+        for index, item in enumerate(items):
+            item.order = Decimal(index + 1 if index < position else index + 2)
+        CollectionItem.objects.bulk_update(items, ["order"])
+        return Decimal(position + 1)
 
     @extend_schema(
         description=(
@@ -318,7 +309,8 @@ class CollectionViewSet(ModelViewSet[Collection]):
         description=(
             "Move a single item to a new position within its current tier using fractional "
             "indexing. The server calculates a new fractional order value based on the target "
-            "position and its neighbors; no other items are modified. "
+            "position and its neighbors. Other items keep their order values, unless there is no room left "
+            "between the neighbors: then the tier is renumbered. "
             "Position is 0-based: 0 places the item at the top of the tier."
         ),
         request=CollectionItemReorderSerializer,
@@ -360,7 +352,7 @@ class CollectionViewSet(ModelViewSet[Collection]):
         """Reorder a single item in the collection using fractional indexing.
 
         The backend calculates the fractional order based on the target position
-        and its neighbors. This allows inserting items without renumbering others.
+        and its neighbors, so other items rarely need renumbering.
 
         Args:
             request: The HTTP request containing position data
@@ -387,12 +379,11 @@ class CollectionViewSet(ModelViewSet[Collection]):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        # Calculate new fractional order based on position and neighbors
-        new_order = self._calculate_fractional_order(collection, position, tier=item.tier, exclude_item=item)
-
-        # Update the item's order
-        item.order = new_order
-        item.save(update_fields=["order"])
+        with transaction.atomic():
+            _lock_collection(collection)
+            new_order = self._calculate_fractional_order(collection, position, tier=item.tier, exclude_item=item)
+            item.order = new_order
+            item.save(update_fields=["order"])
 
         return Response({"order": str(new_order)}, status=status.HTTP_200_OK)
 
@@ -476,21 +467,19 @@ class CollectionViewSet(ModelViewSet[Collection]):
         # Update tier
         item.tier = tier
 
-        # Calculate new order if position is provided, otherwise append to end
-        if position is not None:
-            new_order = self._calculate_fractional_order(collection, position, tier=tier, exclude_item=item)
-        else:
-            # Append to end of new tier
-            max_order = CollectionItem.objects.filter(
-                collection=collection,
-                tier=tier,
-            ).aggregate(
-                Max("order"),
-            )["order__max"]
-            new_order = (Decimal(str(max_order)) if max_order else Decimal("0.0")) + Decimal("1.0")
+        with transaction.atomic():
+            _lock_collection(collection)
+            # Calculate new order if position is provided, otherwise append to end
+            if position is not None:
+                new_order = self._calculate_fractional_order(collection, position, tier=tier, exclude_item=item)
+            else:
+                max_order = CollectionItem.objects.filter(collection=collection, tier=tier).aggregate(Max("order"))[
+                    "order__max"
+                ]
+                new_order = (max_order or Decimal(0)) + 1
 
-        item.order = new_order
-        item.save(update_fields=["tier", "order"])
+            item.order = new_order
+            item.save(update_fields=["tier", "order"])
 
         return Response({"tier": tier, "order": str(new_order)}, status=status.HTTP_200_OK)
 
@@ -664,11 +653,14 @@ class CollectionItemViewSet(ModelViewSet[CollectionItem]):
         Items are ordered by the 'order' field (ascending, lowest first).
         """
         queryset = super().get_queryset().select_related("collection", "game__stats", "game__game_type", "added_by")
+        if self.action in {"list", "retrieve"}:
+            queryset = queryset.annotate(rank=item_rank())
         user = self.request.user
 
         if not user.is_authenticated:
             return queryset.filter(collection__visibility=CollectionVisibility.PUBLIC).order_by(
                 F("order").asc(nulls_last=True),
+                "id",
             )
 
         # Get IDs of friends
@@ -683,7 +675,7 @@ class CollectionItemViewSet(ModelViewSet[CollectionItem]):
                 | Q(collection__user_id__in=friend_ids, collection__visibility=CollectionVisibility.FRIENDS),
             )
             .distinct()
-            .order_by(F("order").asc(nulls_last=True))
+            .order_by(F("order").asc(nulls_last=True), "id")
         )
 
     def get_serializer_class(
@@ -707,12 +699,11 @@ class CollectionItemViewSet(ModelViewSet[CollectionItem]):
                 message = _("You must be a collaborator to add items to this collection.")
                 raise PermissionDenied(message)
 
-        # Calculate order using fractional indexing for items with empty tier
-        max_order = CollectionItem.objects.filter(
-            collection=collection,
-            tier=serializer.validated_data.get("tier", ""),
-        ).aggregate(Max("order"))["order__max"]
-
-        next_order = Decimal("1.0") if max_order is None else Decimal(str(max_order)) + Decimal("1.0")
-
-        serializer.save(added_by=self.request.user, order=next_order)
+        with transaction.atomic():
+            # Two games added at once would otherwise get the same order.
+            _lock_collection(collection)
+            max_order = CollectionItem.objects.filter(
+                collection=collection,
+                tier=serializer.validated_data.get("tier", ""),
+            ).aggregate(Max("order"))["order__max"]
+            serializer.save(added_by=self.request.user, order=(max_order or Decimal(0)) + 1)

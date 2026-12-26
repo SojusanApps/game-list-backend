@@ -38,6 +38,14 @@ class CollectionItemSerializer(serializers.ModelSerializer[CollectionItem]):
     tier_display = serializers.CharField(source="get_tier_display", read_only=True)
     added_by = UserSerializer(read_only=True)
     description = serializers.SerializerMethodField()
+    rank = serializers.IntegerField(
+        read_only=True,
+        allow_null=True,
+        help_text=(
+            "1-based place of the item within its collection and tier, whatever the filters and ordering of the list. "
+            "Null for items nested in a collection."
+        ),
+    )
 
     class Meta:
         """Meta data for the collection item serializer."""
@@ -46,6 +54,7 @@ class CollectionItemSerializer(serializers.ModelSerializer[CollectionItem]):
         fields = (
             "id",
             "order",
+            "rank",
             "tier",
             "tier_display",
             "description",
