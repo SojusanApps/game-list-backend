@@ -36,6 +36,7 @@ from game_list.games.models import (
     Game,
     GameEngine,
     GameMode,
+    GameStats,
     GameStatus,
     GameType,
     Genre,
@@ -761,6 +762,19 @@ def test_import_games_creates_games_with_simple_and_recursive_relations(command_
 
     assert dlc.parent_game_id == base.id
     assert list(dlc.dlcs.values_list("igdb_id", flat=True)) == [base.igdb_id]
+
+
+@pytest.mark.django_db()
+def test_import_games_creates_stats_and_keeps_existing_ones(command_fixture: Command) -> None:
+    """Every imported game has a stats row, and importing a known game again does not reset its stats."""
+    known = baker.make(Game, igdb_id=1000)
+    GameStats.objects.filter(game=known).update(members_count=3)
+    _mock_batches(command_fixture, [[_game(1000, slug="known"), _game(1001, slug="new")]])
+
+    command_fixture.import_games()
+
+    assert GameStats.objects.get(game__igdb_id=1000).members_count == 3  # noqa: PLR2004
+    assert GameStats.objects.get(game__igdb_id=1001).members_count == 0
 
 
 @pytest.mark.django_db()

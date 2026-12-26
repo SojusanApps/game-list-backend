@@ -8,6 +8,7 @@
 * The `title` filter now understands common series abbreviations and both numeral notations, e.g. `gta 5` finds "Grand Theft Auto V".
 * Games nobody scored no longer get a `rank_position`, and games on nobody's list no longer get a `popularity` (both are returned as `0`). `rank_position` is now based on a weighted average, so a game with a single 10 does not outrank games many people scored highly. Run `just recalculate_stats` after the update, or wait for the nightly task.
 * `ordering` of `GET /games/` always puts games without a value last and breaks ties by ID.
+* `ordering` of `GET /games/` by `rank_position`, `popularity` or `created_at` (either direction) no longer sorts the whole catalogue for every page: with 400,000 games the query for one of the first pages takes a few milliseconds instead of 0.8 s. This adds four indexes on game stats (migration `0009`). The IGDB import now creates the stats row of a new game at once.
 * Fixed `GET /games/release-calendar/` picking the least popular games of each day instead of the most popular ones. Each game now also has `platforms` (short names) and `day_total` (how many games release that day in total).
 * Added the `tracked` parameter to `GET /games/` and `GET /games/release-calendar/`: only games the authenticated user follows or plans to play.
 * Added the `games` (several game IDs, comma-separated) and `friends` (only entries of the authenticated user's friends) parameters to `GET /game-lists/`.

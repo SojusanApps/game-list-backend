@@ -34,6 +34,7 @@ from game_list.games.search import filter_queryset_by_title
 
 if TYPE_CHECKING:
     from django.contrib.auth.models import AnonymousUser
+    from django.db.models.expressions import OrderBy
 
     from game_list.users.models import User
 
@@ -364,9 +365,14 @@ class GameFilterSet(filters.FilterSet):
             "popularity": "stats__popularity",
             "release_date": "release_date",
         }
-        ordering = []
+        ordering: list[OrderBy | str] = []
         for term in value:
-            key = F(sort_fields[term.removeprefix("-")])
+            field = sort_fields[term.removeprefix("-")]
+            if field == "created_at":
+                # Never null, and asking for nulls last would keep the database from using its index.
+                ordering.append(term)
+                continue
+            key = F(field)
             ordering.append(key.desc(nulls_last=True) if term.startswith("-") else key.asc(nulls_last=True))
         return queryset.order_by(*ordering, "id")
 

@@ -58,6 +58,7 @@ from game_list.games.models import (
     StoreMapping,
     TranslationSuggestion,
 )
+from game_list.games.pagination import GamePagination
 from game_list.games.permissions import IsSuggestionSubmitter
 from game_list.games.serializers import (
     CompanyDetailSerializer,
@@ -1221,6 +1222,7 @@ class GameViewSet(ReadOnlyModelViewSet[Game]):
 
     queryset = Game.objects.all()
     permission_classes = (IsAdminOrReadOnly,)
+    pagination_class = GamePagination
     filterset_class = GameFilterSet
 
     def get_queryset(self: Self) -> QuerySet[Game]:
