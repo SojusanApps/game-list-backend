@@ -49,6 +49,35 @@ class IGDBModel(models.Model):
         return f"{self.igdb_id}"
 
 
+class IGDBImportCheckpoint(BaseModel):
+    """How far the last complete IGDB import of one kind of data got.
+
+    Written only when the import went through to the end, so the next one starts from there and an interrupted
+    import is repeated. Without a checkpoint everything is imported.
+    """
+
+    endpoint = models.CharField(
+        _("endpoint"),
+        max_length=50,
+        unique=True,
+        help_text="The IGDB endpoint the data comes from (e.g. games, companies).",
+    )
+    imported_until = models.DateTimeField(
+        _("imported until"),
+        help_text="All changes made in IGDB before this moment are already imported.",
+    )
+
+    class Meta(BaseModel.Meta):
+        """Meta data for the IGDB import checkpoint model."""
+
+        verbose_name = _("IGDB import checkpoint")
+        verbose_name_plural = _("IGDB import checkpoints")
+
+    def __str__(self: Self) -> str:
+        """String representation of the IGDB import checkpoint model."""
+        return f"{self.endpoint} - {self.imported_until}"
+
+
 class Company(BaseLookupModel, IGDBModel):
     """Data about company."""
 

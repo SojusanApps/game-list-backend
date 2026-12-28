@@ -22,7 +22,7 @@ _Avoid_: dictionary model, lookup table, reference data, master data
 ## Glossary
 
 **IGDB Import**:
-The process by which games are created or updated in the system by fetching data from the IGDB database. The canonical source of truth for game records. Triggers re-normalization of `search_title`.
+The process by which games are created or updated in the system by fetching data from the IGDB database. The canonical source of truth for game records. Triggers re-normalization of `search_title`. Each run fetches what changed in IGDB since the start of the last complete import of the same kind of data (its **checkpoint**); an interrupted import does not move the checkpoint, nor do the imports that follow it in the same run, because their links to the missing data would be lost. Without a checkpoint everything is fetched.
 _Avoid_: sync, game sync, IGDB sync
 
 **Game Video**:
