@@ -417,13 +417,11 @@ class GameStats(models.Model):
     popularity = models.PositiveIntegerField(
         _("popularity"),
         null=True,
-        db_index=True,
         help_text="The game's popularity rank, updated periodically by a background task.",
     )
     rank_position = models.PositiveIntegerField(
         _("rank position"),
         null=True,
-        db_index=True,
         help_text="The game's position in the all-time ranking, updated periodically.",
     )
 
@@ -432,6 +430,15 @@ class GameStats(models.Model):
 
         verbose_name = _("game stats")
         verbose_name_plural = _("game stats")
+        # The whole sort key of the catalogue's `ordering` (see `GameFilterSet.filter_ordering`), so `GamePaginator`
+        # can read a page straight from the index. Nearly all games have no rank, so an index without `game` would
+        # still leave them to be sorted.
+        indexes: ClassVar[list[models.Index]] = [
+            models.Index(models.F("rank_position").asc(nulls_last=True), "game", name="gamestats_rank_asc"),
+            models.Index(models.F("rank_position").desc(nulls_last=True), "game", name="gamestats_rank_desc"),
+            models.Index(models.F("popularity").asc(nulls_last=True), "game", name="gamestats_popularity_asc"),
+            models.Index(models.F("popularity").desc(nulls_last=True), "game", name="gamestats_popularity_desc"),
+        ]
 
     def __str__(self: Self) -> str:
         """String representation of the game stats model."""

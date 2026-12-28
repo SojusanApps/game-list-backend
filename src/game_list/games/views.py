@@ -3,7 +3,8 @@
 from typing import TYPE_CHECKING, Any, Self, cast
 
 from django.db import transaction
-from django.db.models import Count
+from django.db.models import Count, F, Window
+from django.db.models.functions import RowNumber
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from drf_spectacular.types import OpenApiTypes
@@ -35,6 +36,7 @@ from game_list.games.filters import (
     PlayerPerspectiveFilterSet,
     StoreMappingFilterSet,
     TranslationSuggestionFilterSet,
+    tracked_games,
 )
 from game_list.games.models import (
     Company,
@@ -56,6 +58,8 @@ from game_list.games.models import (
     StoreMapping,
     TranslationSuggestion,
 )
+from game_list.games.openapi import RELATED_GAME_FILTER_PARAMETERS
+from game_list.games.pagination import GamePagination
 from game_list.games.permissions import IsSuggestionSubmitter
 from game_list.games.serializers import (
     CompanyDetailSerializer,
@@ -67,6 +71,7 @@ from game_list.games.serializers import (
     GameListBulkCreateItemSerializer,
     GameListCompareResponseSerializer,
     GameListCreateSerializer,
+    GameListGameIdsSerializer,
     GameListSerializer,
     GameMediaSerializer,
     GameModeSerializer,
@@ -79,33 +84,40 @@ from game_list.games.serializers import (
     GenreSerializer,
     PlatformSerializer,
     PlayerPerspectiveSerializer,
+    ReleaseCalendarGameSerializer,
     ReleaseCalendarQuerySerializer,
     StoreImportRequestSerializer,
     StoreImportResponseSerializer,
     StoreLinkRequestSerializer,
+    StoreLinkResponseSerializer,
+    StoreMappingBulkReviewResponseSerializer,
+    StoreMappingBulkReviewSerializer,
     StoreMappingCreateSerializer,
     StoreMappingRefSerializer,
     StoreMappingRejectSerializer,
     StoreMappingSerializer,
     StoreNotAGameRequestSerializer,
+    TranslationSuggestionAcceptSerializer,
     TranslationSuggestionCreateSerializer,
     TranslationSuggestionSerializer,
 )
 from game_list.games.store_import import (
     StoreEntry,
     StoreLink,
+    StorePick,
     accept_mapping,
     create_accepted_mapping,
     import_entries,
-    link_listed_games,
-    submit_pending_mapping,
+    link_games,
+    review_mappings,
+    submit_pending_mappings,
+    suggest_games,
 )
 from game_list.notifications.constants import NotificationCategory, NotificationVerb
 from game_list.notifications.utils import notify_send
 from game_list.users.models import User
 
 if TYPE_CHECKING:
-    import datetime as dt
 
     from django.db.models import QuerySet
     from rest_framework.request import Request
@@ -255,69 +267,23 @@ class GameFollowViewSet(
                 description="Filter by game ID.",
             ),
             OpenApiParameter(
+                name="games",
+                description="Filter by several game IDs, separated by commas (e.g. `games=1,2,3`).",
+                type=OpenApiTypes.STR,
+            ),
+            OpenApiParameter(
                 name="user",
                 description="Filter by user ID.",
             ),
             OpenApiParameter(
-                name="title",
-                description="Filter by game title using fuzzy trigram similarity (supports typos and partial matches).",
+                name="friends",
+                description=(
+                    "Set to true to list only entries of the authenticated user's friends. "
+                    "Anonymous visitors get an empty list."
+                ),
+                type=OpenApiTypes.BOOL,
             ),
-            OpenApiParameter(
-                name="release_date_after",
-                description="Filter games released on or after this date (YYYY-MM-DD).",
-            ),
-            OpenApiParameter(
-                name="release_date_before",
-                description="Filter games released on or before this date (YYYY-MM-DD).",
-            ),
-            OpenApiParameter(
-                name="publisher",
-                description="Filter by publisher name (English or Polish, case-insensitive substring match).",
-            ),
-            OpenApiParameter(
-                name="developer",
-                description="Filter by developer name (English or Polish, case-insensitive substring match).",
-            ),
-            OpenApiParameter(
-                name="genres",
-                description="Filter by genre name (English or Polish). Can be specified multiple times.",
-                many=True,
-            ),
-            OpenApiParameter(
-                name="platforms",
-                description="Filter by platform name (English or Polish). Can be specified multiple times.",
-                many=True,
-            ),
-            OpenApiParameter(
-                name="game_type",
-                description="Filter by game type (English or Polish). Can be specified multiple times.",
-                many=True,
-            ),
-            OpenApiParameter(
-                name="game_status",
-                description="Filter by game release status (English or Polish). Can be specified multiple times.",
-                many=True,
-            ),
-            OpenApiParameter(
-                name="game_engines",
-                description="Filter by game engine name (English or Polish). Can be specified multiple times.",
-                many=True,
-            ),
-            OpenApiParameter(
-                name="game_modes",
-                description="Filter by game mode (English or Polish). Can be specified multiple times.",
-                many=True,
-            ),
-            OpenApiParameter(
-                name="player_perspectives",
-                description="Filter by player perspective (English or Polish). Can be specified multiple times.",
-                many=True,
-            ),
-            OpenApiParameter(
-                name="external_games",
-                description="Filter by external game source (English or Polish). Can be specified multiple times.",
-                many=True,
-            ),
+            *RELATED_GAME_FILTER_PARAMETERS,
             OpenApiParameter(
                 name="ordering",
                 description=(
@@ -354,7 +320,7 @@ class GameFollowViewSet(
 class GameListViewSet(ModelViewSet[GameList]):
     """A ViewSet for the GameList model."""
 
-    queryset = GameList.objects.all()
+    queryset = GameList.objects.select_related("game", "user").prefetch_related("owned_on")
     serializer_class = GameListSerializer
     permission_classes = (IsAuthenticatedOrReadOnly, IsOwner)
     filterset_class = GameListFilterSet
@@ -407,7 +373,8 @@ class GameListViewSet(ModelViewSet[GameList]):
             "games that are not on the authenticated user's game list are added as Plan to Play, unscored, with "
             "`owned_on` set to the store only for owned (not wishlisted) games. For a matched game already on the "
             "list nothing changes except that an owned game's store is appended to `owned_on`. Unmatched entries "
-            "are returned so the client can run the title match step on them. Entries a Store Mapping marks as "
+            "are returned so the client can run the title match step on them, each with the catalogue games that "
+            "have exactly the same title. Entries a Store Mapping marks as "
             "not a game are skipped and returned as `skipped`."
         ),
         request=StoreImportRequestSerializer,
@@ -427,6 +394,7 @@ class GameListViewSet(ModelViewSet[GameList]):
         with transaction.atomic():
             outcome = import_entries(entries, request.user)
 
+        suggestions = suggest_games(entry.title for entry in outcome.unmatched)
         games = Game.objects.in_bulk({game_id for _, game_id in (*outcome.imported, *outcome.already_added)})
         serializer = StoreImportResponseSerializer(
             {
@@ -444,6 +412,7 @@ class GameListViewSet(ModelViewSet[GameList]):
                         "store_id": entry.store_id,
                         "title": entry.title,
                         "wishlisted": entry.wishlisted,
+                        "suggestions": suggestions.get(entry.title, []),
                     }
                     for entry in outcome.unmatched
                 ],
@@ -462,17 +431,18 @@ class GameListViewSet(ModelViewSet[GameList]):
 
     @extend_schema(
         description=(
-            "Match store entries by hand to games that are already on the authenticated user's game list. Each "
-            "match is recorded as a pending Store Mapping of the user, and for an owned (not wishlisted) entry "
-            "the store is appended to `owned_on`. Nothing else of the game list entry changes; a game that is "
-            "not on the list is ignored."
+            "Apply the matches the authenticated user made by hand for store entries. A game that is not on their "
+            "game list is added as Plan to Play, unscored; for one already on it nothing changes except "
+            "`owned_on`. For an owned (not wishlisted) entry the store is appended to `owned_on`. Each match is "
+            "recorded as a pending Store Mapping of the user. All matches are applied or none, and sending the "
+            "same ones again is safe."
         ),
         request=StoreLinkRequestSerializer,
-        responses={204: None},
+        responses={200: StoreLinkResponseSerializer},
     )
     @action(detail=False, methods=["post"], url_path="store-link", filter_backends=[], pagination_class=None)
     def store_link(self: Self, request: Request) -> Response:
-        """Link store entries to games the user already has."""
+        """Apply the matches the user made by hand for store entries."""
         if not request.user.is_authenticated:
             return Response(status=status.HTTP_401_UNAUTHORIZED)
 
@@ -487,8 +457,8 @@ class GameListViewSet(ModelViewSet[GameList]):
             for item in serializer.validated_data["entries"]
         ]
         with transaction.atomic():
-            link_listed_games(links, request.user)
-        return Response(status=status.HTTP_204_NO_CONTENT)
+            outcome = link_games(links, request.user)
+        return Response(StoreLinkResponseSerializer(outcome).data)
 
     @extend_schema(
         description=(
@@ -509,14 +479,30 @@ class GameListViewSet(ModelViewSet[GameList]):
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         with transaction.atomic():
-            for item in serializer.validated_data["entries"]:
-                submit_pending_mapping(
-                    request.user,
-                    (item["platform"], item["store_id"]),
-                    item["store_title"],
-                    None,
-                )
+            submit_pending_mappings(
+                request.user,
+                [
+                    StorePick((item["platform"], item["store_id"]), item["store_title"], None)
+                    for item in serializer.validated_data["entries"]
+                ],
+            )
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @extend_schema(
+        description=(
+            "Return the ids of all games on the authenticated user's game list, without pagination. Use it to "
+            "mark games the user already has."
+        ),
+        responses={200: GameListGameIdsSerializer},
+    )
+    @action(detail=False, methods=["get"], url_path="game-ids", filter_backends=[], pagination_class=None)
+    def game_ids(self: Self, request: Request) -> Response:
+        """Return the ids of the games on the authenticated user's list."""
+        if not request.user.is_authenticated:
+            return Response(status=status.HTTP_401_UNAUTHORIZED)
+
+        game_ids = GameList.objects.filter(user=request.user).order_by("game_id").values_list("game_id", flat=True)
+        return Response(GameListGameIdsSerializer({"game_ids": list(game_ids)}).data)
 
     @extend_schema(
         description=(
@@ -572,14 +558,14 @@ class GameListViewSet(ModelViewSet[GameList]):
 
         with transaction.atomic():
             instances = [s.save() for s in serializers_list]
-            for instance, refs in zip(instances, store_refs, strict=True):
-                for store_ref in refs:
-                    submit_pending_mapping(
-                        cast("User", request.user),
-                        (store_ref["platform"], store_ref["store_id"]),
-                        store_ref["store_title"],
-                        instance.game,
-                    )
+            submit_pending_mappings(
+                cast("User", request.user),
+                [
+                    StorePick((ref["platform"], ref["store_id"]), ref["store_title"], instance.game_id)
+                    for instance, refs in zip(instances, store_refs, strict=True)
+                    for ref in refs
+                ],
+            )
 
         result = GameListSerializer(instances, many=True, context=self.get_serializer_context())
         return Response(result.data, status=status.HTTP_201_CREATED)
@@ -856,7 +842,7 @@ class TranslationSuggestionViewSet(
 ):
     """A ViewSet for submitting and browsing translation suggestions."""
 
-    queryset = TranslationSuggestion.objects.all()
+    queryset = TranslationSuggestion.objects.select_related("game", "submitted_by", "reviewed_by")
     permission_classes = (IsAuthenticated,)
     filterset_class = TranslationSuggestionFilterSet
 
@@ -882,13 +868,17 @@ class TranslationSuggestionViewSet(
         serializer = self.get_serializer(suggestion)
         return Response(serializer.data)
 
+    @extend_schema(request=TranslationSuggestionAcceptSerializer, responses={200: TranslationSuggestionSerializer})
     @action(
         detail=True,
         methods=["post"],
         permission_classes=[IsAdminUser],
     )
     def accept(self: Self, request: Request, pk: str | None = None) -> Response:  # noqa: ARG002
-        """Accept a pending suggestion, applying it to the game and superseding sibling suggestions."""
+        """Accept a pending suggestion, applying it to the game and superseding sibling suggestions.
+
+        A corrected `proposed_value` replaces the suggested text, on the game as well as on the suggestion.
+        """
         if not request.user.is_authenticated:
             return Response(status=status.HTTP_401_UNAUTHORIZED)
 
@@ -896,6 +886,13 @@ class TranslationSuggestionViewSet(
         if suggestion.status != TranslationSuggestion.Status.PENDING:
             message = _("Only a pending suggestion can be accepted.")
             raise ValidationError(message)
+
+        accept_serializer = TranslationSuggestionAcceptSerializer(
+            data=request.data,
+            context={"suggestion": suggestion},
+        )
+        accept_serializer.is_valid(raise_exception=True)
+        suggestion.proposed_value = accept_serializer.validated_data.get("proposed_value", suggestion.proposed_value)
 
         now = timezone.now()
         with transaction.atomic():
@@ -906,7 +903,7 @@ class TranslationSuggestionViewSet(
             suggestion.status = TranslationSuggestion.Status.ACCEPTED
             suggestion.reviewed_by = request.user
             suggestion.reviewed_at = now
-            suggestion.save(update_fields=["status", "reviewed_by", "reviewed_at"])
+            suggestion.save(update_fields=["proposed_value", "status", "reviewed_by", "reviewed_at"])
 
             TranslationSuggestion.objects.filter(
                 game=game,
@@ -968,7 +965,7 @@ class TranslationSuggestionViewSet(
     list=extend_schema(
         description=(
             "List store mappings (admin only), pending ones for review as well as accepted and rejected ones. "
-            "Filter by status, platform, store id, game or submitter."
+            "Filter by status, platform, store id, game or submitter, or search by title."
         ),
         parameters=[
             OpenApiParameter(name="id", description="Filter by exact store mapping ID."),
@@ -989,6 +986,18 @@ class TranslationSuggestionViewSet(
             OpenApiParameter(
                 name="not_a_game",
                 description="Filter mappings that mark a store item as not a game (true) or map it to a game (false).",
+            ),
+            OpenApiParameter(
+                name="search",
+                description="Search by a part of the store title, the store id or the title of the mapped game.",
+            ),
+            OpenApiParameter(
+                name="same_title",
+                description=(
+                    "Filter mappings whose store title is (true) or is not (false) the title of the mapped game, "
+                    "ignoring case, accents and punctuation."
+                ),
+                type=OpenApiTypes.BOOL,
             ),
         ],
     ),
@@ -1073,6 +1082,29 @@ class StoreMappingViewSet(GenericViewSet[StoreMapping], ListModelMixin, Retrieve
         mapping.rejection_reason = reason_serializer.validated_data["rejection_reason"]
         mapping.save(update_fields=["status", "reviewed_by", "reviewed_at", "rejection_reason"])
         return Response(self._serialize(mapping))
+
+    @extend_schema(
+        description=(
+            "Accept or reject up to 100 pending store mappings at once, with the same effects as doing it one by "
+            "one. Mappings that are no longer pending are skipped, and so are the ones that map one store id to "
+            "different games when accepting."
+        ),
+        request=StoreMappingBulkReviewSerializer,
+        responses={200: StoreMappingBulkReviewResponseSerializer},
+    )
+    @action(detail=False, methods=["post"], url_path="bulk-review")
+    def bulk_review(self: Self, request: Request) -> Response:
+        """Accept or reject several pending store mappings."""
+        serializer = StoreMappingBulkReviewSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        ids = set(serializer.validated_data["ids"])
+        reviewed = review_mappings(
+            ids,
+            cast("User", request.user),
+            accept=serializer.validated_data["decision"] == StoreMapping.Status.ACCEPTED,
+            rejection_reason=serializer.validated_data["rejection_reason"],
+        )
+        return Response({"reviewed": reviewed, "skipped": len(ids) - reviewed})
 
 
 @extend_schema_view(
@@ -1178,8 +1210,17 @@ class StoreMappingViewSet(GenericViewSet[StoreMapping], ListModelMixin, Retrieve
                     "Order results by field. "
                     "Accepted values: rank_position, -rank_position, popularity, -popularity, "
                     "release_date, -release_date, created_at, -created_at. "
-                    "Prefix with '-' for descending."
+                    "Prefix with '-' for descending. rank_position and popularity are ranks: 1 is the best. "
+                    "Games without a value always come last."
                 ),
+            ),
+            OpenApiParameter(
+                name="tracked",
+                description=(
+                    "Set to true to list only games the authenticated user follows or has on their list as "
+                    "Plan to Play. Anonymous visitors get an empty list."
+                ),
+                type=OpenApiTypes.BOOL,
             ),
         ],
     ),
@@ -1197,12 +1238,13 @@ class GameViewSet(ReadOnlyModelViewSet[Game]):
 
     queryset = Game.objects.all()
     permission_classes = (IsAdminOrReadOnly,)
+    pagination_class = GamePagination
     filterset_class = GameFilterSet
 
     def get_queryset(self: Self) -> QuerySet[Game]:
         """Get the queryset for the Game model."""
         queryset = super().get_queryset()
-        if self.action == "list":
+        if self.action in ("list", "release_calendar"):
             return queryset.select_related("stats", "game_status", "game_type")
 
         return queryset.select_related(
@@ -1229,9 +1271,11 @@ class GameViewSet(ReadOnlyModelViewSet[Game]):
 
     def get_serializer_class(
         self: Self,
-    ) -> type[GameSerializer | GameSimpleListSerializer]:
+    ) -> type[GameSerializer | GameSimpleListSerializer | ReleaseCalendarGameSerializer]:
         """Get the serializer class for the Game model."""
-        if self.action in ("list", "release_calendar"):
+        if self.action == "release_calendar":
+            return ReleaseCalendarGameSerializer
+        if self.action == "list":
             return GameSimpleListSerializer
         return GameSerializer
 
@@ -1240,11 +1284,12 @@ class GameViewSet(ReadOnlyModelViewSet[Game]):
             "Return all games releasing within a specified date range, grouped by day. "
             "Both `start_date` and `end_date` are required; the range must span at most 31 days. "
             "Up to 3 games per day are included in the response, ordered by release date and "
-            "then by descending popularity. Returns an empty list if no games fall in the range."
+            "then from the most to the least popular; `day_total` tells how many games release that day in total. "
+            "Returns an empty list if no games fall in the range."
         ),
         request=None,
         parameters=[ReleaseCalendarQuerySerializer],
-        responses={200: GameSimpleListSerializer(many=True), 400: None},
+        responses={200: ReleaseCalendarGameSerializer(many=True), 400: None},
     )
     @action(
         detail=False,
@@ -1268,29 +1313,24 @@ class GameViewSet(ReadOnlyModelViewSet[Game]):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        queryset = (
-            self.get_queryset()
-            .filter(release_date__range=(start_date, end_date))
-            .order_by("release_date", "-stats__popularity")
+        queryset = self.get_queryset()
+        if query_serializer.validated_data["tracked"]:
+            queryset = tracked_games(queryset, request.user)
+
+        # `popularity` is a rank, so the most popular game has the lowest number.
+        by_popularity = (F("stats__popularity").asc(nulls_last=True), "pk")
+        games = (
+            queryset.filter(release_date__range=(start_date, end_date))
+            .annotate(
+                day_total=Window(Count("pk"), partition_by="release_date"),
+                day_position=Window(RowNumber(), partition_by="release_date", order_by=by_popularity),
+            )
+            .filter(day_position__lte=MAX_GAMES_PER_DAY_IN_CALENDAR)
+            .order_by("release_date", "day_position")
+            .prefetch_related("platforms")
         )
 
-        grouped_games: dict[dt.date, list[Game]] = {}
-        for game in queryset:
-            release_date = game.release_date
-            if release_date is None:
-                continue
-
-            if release_date not in grouped_games:
-                grouped_games[release_date] = []
-
-            if len(grouped_games[release_date]) < MAX_GAMES_PER_DAY_IN_CALENDAR:
-                grouped_games[release_date].append(game)
-
-        final_games = []
-        for date_games in grouped_games.values():
-            final_games.extend(date_games)
-
-        serializer = self.get_serializer(final_games, many=True)
+        serializer = self.get_serializer(games, many=True)
         return Response(serializer.data)
 
 

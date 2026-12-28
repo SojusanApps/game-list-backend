@@ -280,7 +280,7 @@ def test_ordering_by_unknown_field_is_rejected(api_client: APIClient, user_fixtu
     """Only the documented keys (with an optional `-` prefix) are accepted orderings."""
     _entry(user_fixture, "Any", 5)
 
-    response = api_client.get(reverse("games:game-lists-list"), {"ordering": "playtime"})
+    response = api_client.get(reverse("games:game-lists-list"), {"ordering": "description"})
 
     assert response.status_code == status.HTTP_400_BAD_REQUEST
     assert "ordering" in response.json()

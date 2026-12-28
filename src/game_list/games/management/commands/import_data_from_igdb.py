@@ -34,6 +34,7 @@ from game_list.games.models import (
     Game,
     GameEngine,
     GameMode,
+    GameStats,
     GameStatus,
     GameType,
     Genre,
@@ -445,6 +446,8 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             import_start_timestamp=import_start_timestamp,
         ):
             total_imported_games += len(imported_games)
+            # `bulk_create` sends no signals, so the stats every game needs are created here.
+            GameStats.objects.bulk_create([GameStats(game=game) for game in imported_games], ignore_conflicts=True)
             self._process_game_batch(
                 imported_games,
                 igdb_games,

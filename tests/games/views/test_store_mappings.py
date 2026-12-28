@@ -395,11 +395,11 @@ def test_user_not_a_game_requires_authentication_and_entries(api_client: APIClie
 
 
 @pytest.mark.django_db()
-def test_store_link_maps_listed_game_and_appends_owned_store_only(
+def test_store_link_adds_missing_games_and_only_appends_store_to_listed_ones(
     api_client: APIClient,
     user_fixture: UserModel,
 ) -> None:
-    """Linking a store entry to a listed game records a pending mapping and only appends the owned store."""
+    """A match adds a game missing from the list; for a listed one only the owned store is appended."""
     from game_list.games.models import GameListStatus, GameMedia  # noqa: PLC0415
 
     game, wishlisted_game, unlisted = baker.make(Game, _quantity=3)
@@ -417,12 +417,34 @@ def test_store_link_maps_listed_game_and_appends_owned_store_only(
         format="json",
     )
 
-    assert response.status_code == status.HTTP_204_NO_CONTENT
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json() == {"added": 1, "already_added": 2}
     entry.refresh_from_db()
     assert (entry.status, entry.score, list(entry.owned_on.all())) == (GameListStatus.COMPLETED, 9, [gog])
     assert wishlisted_entry.owned_on.count() == 0
-    assert set(StoreMapping.objects.values_list("store_id", flat=True)) == {"1", "2"}
-    assert not GameList.objects.filter(user=user_fixture, game=unlisted).exists()
+    assert set(StoreMapping.objects.values_list("store_id", flat=True)) == {"1", "2", "3"}
+    added = GameList.objects.get(user=user_fixture, game=unlisted)
+    assert (added.status, added.score, list(added.owned_on.all())) == (GameListStatus.PLAN_TO_PLAY, None, [gog])
+
+
+@pytest.mark.django_db()
+def test_store_link_can_be_sent_again(api_client: APIClient, user_fixture: UserModel) -> None:
+    """Sending the same matches again adds nothing, and a changed pick replaces the pending mapping."""
+    first, second = baker.make(Game, _quantity=2)
+    api_client.force_authenticate(user=user_fixture)
+    url = reverse("games:game-lists-store-link")
+
+    def body(game: Game) -> dict[str, object]:
+        entry = {"platform": "gog", "store_id": "1", "title": "T", "wishlisted": True, "game": game.pk}
+        return {"entries": [entry]}
+
+    api_client.post(url, body(first), format="json")
+    again = api_client.post(url, body(first), format="json")
+    api_client.post(url, body(second), format="json")
+
+    assert again.json() == {"added": 0, "already_added": 1}
+    assert GameList.objects.filter(user=user_fixture, game=first).count() == 1
+    assert StoreMapping.objects.get().game == second
 
 
 @pytest.mark.django_db()

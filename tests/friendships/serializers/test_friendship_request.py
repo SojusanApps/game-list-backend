@@ -24,13 +24,7 @@ def test_friendship_to_myself(user_fixture: UserModel) -> None:
     with pytest.raises(ValidationError) as exception_info:
         serializer.is_valid(raise_exception=True)
 
-    exc_detail = exception_info.value.detail
-    if isinstance(exc_detail, list):
-        raise SerializerValidationDetailError
-    if isinstance(exc_list_detail := exc_detail["non_field_errors"], list):
-        assert str(exc_list_detail[0]) == "Can't create friendship request to yourself."
-    else:
-        raise SerializerValidationDetailError
+    assert exception_info.value.detail == {"non_field_errors": ["Can't create friendship request to yourself."]}
 
 
 @pytest.mark.django_db()
@@ -45,13 +39,7 @@ def test_users_are_already_friends(
     with pytest.raises(ValidationError) as exception_info:
         serializer.is_valid(raise_exception=True)
 
-    exc_detail = exception_info.value.detail
-    if isinstance(exc_detail, list):
-        raise SerializerValidationDetailError
-    if isinstance(exc_list_detail := exc_detail["non_field_errors"], list):
-        assert str(exc_list_detail[0]) == "You are already friends."
-    else:
-        raise SerializerValidationDetailError
+    assert exception_info.value.detail == {"non_field_errors": ["You are already friends."]}
 
 
 @pytest.mark.django_db()
@@ -66,13 +54,7 @@ def test_you_already_sent_friendship_request(
     with pytest.raises(ValidationError) as exception_info:
         serializer.is_valid(raise_exception=True)
 
-    exc_detail = exception_info.value.detail
-    if isinstance(exc_detail, list):
-        raise SerializerValidationDetailError
-    if isinstance(exc_list_detail := exc_detail["non_field_errors"], list):
-        assert str(exc_list_detail[0]) == ("The fields sender, receiver must make a unique set.")
-    else:
-        raise SerializerValidationDetailError
+    assert exception_info.value.detail == {"non_field_errors": ["The fields sender, receiver must make a unique set."]}
 
 
 @pytest.mark.django_db()
@@ -114,10 +96,4 @@ def test_user_already_sent_friendship_request(
     with pytest.raises(ValidationError) as exception_info:
         serializer.is_valid(raise_exception=True)
 
-    exc_detail = exception_info.value.detail
-    if isinstance(exc_detail, list):
-        raise SerializerValidationDetailError
-    if isinstance(exc_list_detail := exc_detail["non_field_errors"], list):
-        assert str(exc_list_detail[0]) == ("This user already sent a friendship request to you.")
-    else:
-        raise SerializerValidationDetailError
+    assert exception_info.value.detail == {"non_field_errors": ["This user already sent a friendship request to you."]}

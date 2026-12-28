@@ -27,6 +27,7 @@ from game_list.games.models import (
     TranslationSuggestion,
     TranslationSuggestionField,
 )
+from game_list.games.utils import is_same_title
 from game_list.moderation.masking import mask_if_moderated
 from game_list.users.serializers import UserSerializer, UserSimpleSerializer
 
@@ -390,6 +391,25 @@ class GameSimpleListSerializer(serializers.ModelSerializer[Game]):
         )
 
 
+class ReleaseCalendarGameSerializer(GameSimpleListSerializer):
+    """A game in the release calendar, with what a calendar day needs to show."""
+
+    platforms = serializers.SerializerMethodField(help_text="Short names of the game's platforms.")
+    day_total = serializers.IntegerField(
+        read_only=True,
+        help_text="How many games release on the same day, including those left out of the response.",
+    )
+
+    class Meta(GameSimpleListSerializer.Meta):
+        """Meta data for the release calendar game serializer."""
+
+        fields = (*GameSimpleListSerializer.Meta.fields, "platforms", "day_total")  # type: ignore[assignment]
+
+    def get_platforms(self: Self, instance: Game) -> list[str]:
+        """Return platform abbreviations, falling back to the full name."""
+        return sorted(platform.abbreviation or platform.name for platform in instance.platforms.all())
+
+
 class GameVideoSerializer(serializers.Serializer[Any]):
     """A serializer for a YouTube video of a game."""
 
@@ -475,6 +495,11 @@ class ReleaseCalendarQuerySerializer(serializers.Serializer[Any]):
         required=True,
         help_text="End date of the release date range (YYYY-MM-DD). Must be at most 31 days after start_date.",
     )
+    tracked = serializers.BooleanField(
+        required=False,
+        default=False,
+        help_text="Only games the authenticated user follows or has on their list as Plan to Play.",
+    )
 
 
 TRANSLATION_SUGGESTION_FIELD_MAX_LENGTHS: dict[str, int] = {
@@ -491,6 +516,14 @@ class GameReferenceSerializer(serializers.ModelSerializer[Game]):
 
         model = Game
         fields = ("id", "title", "slug", "cover_image_id")
+
+
+def validate_suggestion_length(field: str, value: str) -> None:
+    """Refuse a text longer than the game field it is meant for."""
+    max_length = TRANSLATION_SUGGESTION_FIELD_MAX_LENGTHS[field]
+    if len(value) > max_length:
+        message = _("Ensure this field has no more than %(max_length)s characters.") % {"max_length": max_length}
+        raise serializers.ValidationError(message)
 
 
 class TranslationSuggestionSerializer(serializers.ModelSerializer[TranslationSuggestion]):
@@ -531,6 +564,20 @@ class TranslationSuggestionSerializer(serializers.ModelSerializer[TranslationSug
         )
 
 
+class TranslationSuggestionAcceptSerializer(serializers.Serializer[Any]):
+    """The text an admin corrected before accepting a suggestion."""
+
+    proposed_value = serializers.CharField(
+        required=False,
+        help_text="The corrected text to apply instead of the proposed one. Omit it to accept the suggestion as it is.",
+    )
+
+    def validate_proposed_value(self: Self, value: str) -> str:
+        """Check the corrected text against the max length of the suggestion's field."""
+        validate_suggestion_length(self.context["suggestion"].field, value)
+        return value
+
+
 class TranslationSuggestionCreateSerializer(serializers.ModelSerializer[TranslationSuggestion]):
     """A serializer for submitting a new translation suggestion."""
 
@@ -557,13 +604,10 @@ class TranslationSuggestionCreateSerializer(serializers.ModelSerializer[Translat
         for the same game+field.
         """
         field: str = attrs["field"]
-        max_length = TRANSLATION_SUGGESTION_FIELD_MAX_LENGTHS[field]
-        proposed_value: str = attrs.get("proposed_value", "")
-        if len(proposed_value) > max_length:
-            proposed_value_message = _("Ensure this field has no more than %(max_length)s characters.") % {
-                "max_length": max_length,
-            }
-            raise serializers.ValidationError({"proposed_value": proposed_value_message})
+        try:
+            validate_suggestion_length(field, attrs.get("proposed_value", ""))
+        except serializers.ValidationError as error:
+            raise serializers.ValidationError({"proposed_value": error.detail}) from error
 
         request = self.context["request"]
         if TranslationSuggestion.objects.filter(
@@ -633,6 +677,28 @@ class StoreImportedGameSerializer(serializers.Serializer[Any]):
     game = GameReferenceSerializer(help_text="The game the entry was matched to.")
 
 
+class StoreSuggestedGameSerializer(serializers.ModelSerializer[Game]):
+    """A game suggested for a store entry, with the release date that tells games of the same title apart."""
+
+    class Meta:
+        """Meta data for the store suggested game serializer."""
+
+        model = Game
+        fields = ("id", "title", "slug", "cover_image_id", "release_date")
+
+
+class StoreUnmatchedEntrySerializer(StoreEntrySerializer):
+    """A store entry that could not be matched by its store id."""
+
+    suggestions = StoreSuggestedGameSerializer(
+        many=True,
+        help_text=(
+            "Catalogue games with exactly this title, the oldest first. One game is almost certainly the right one; "
+            "with several the user has to choose."
+        ),
+    )
+
+
 class StoreImportResponseSerializer(serializers.Serializer[Any]):
     """A serializer for the store import endpoint response."""
 
@@ -641,7 +707,7 @@ class StoreImportResponseSerializer(serializers.Serializer[Any]):
         many=True,
         help_text="Entries matched to a game that was already on the game list.",
     )
-    unmatched = StoreEntrySerializer(
+    unmatched = StoreUnmatchedEntrySerializer(
         many=True,
         help_text="Entries that could not be matched and need the title match step.",
     )
@@ -666,11 +732,11 @@ class StoreMappingRefSerializer(serializers.Serializer[Any]):
 
 
 class StoreLinkItemSerializer(StoreEntrySerializer):
-    """A store entry matched by hand to a game that is already on the user's game list."""
+    """A store entry the user matched by hand to a game."""
 
     game = serializers.PrimaryKeyRelatedField(  # type: ignore[var-annotated]
         queryset=Game.objects.all(),
-        help_text="The game on the user's list the entry was matched to.",
+        help_text="The game the entry was matched to.",
     )
 
 
@@ -678,6 +744,22 @@ class StoreLinkRequestSerializer(serializers.Serializer[Any]):
     """A serializer for the store link endpoint request body."""
 
     entries = StoreLinkItemSerializer(many=True, allow_empty=False, help_text="Matches to apply.")
+
+
+class StoreLinkResponseSerializer(serializers.Serializer[Any]):
+    """A serializer for the store link endpoint response."""
+
+    added = serializers.IntegerField(help_text="How many games were new to the list and have been added.")
+    already_added = serializers.IntegerField(help_text="How many games were on the list already.")
+
+
+class GameListGameIdsSerializer(serializers.Serializer[Any]):
+    """A serializer for the ids of the games on a user's game list."""
+
+    game_ids = serializers.ListField(
+        child=serializers.IntegerField(),
+        help_text="Ids of all games on the authenticated user's game list.",
+    )
 
 
 class StoreNotAGameRequestSerializer(serializers.Serializer[Any]):
@@ -694,6 +776,9 @@ class StoreMappingSerializer(serializers.ModelSerializer[StoreMapping]):
     """A serializer for reading store mappings."""
 
     game = GameReferenceSerializer(read_only=True, allow_null=True)
+    same_title = serializers.SerializerMethodField(
+        help_text="Whether the title on the store is the title of the mapped game, ignoring case and punctuation.",
+    )
     submitted_by = UserSimpleSerializer(read_only=True)
     reviewed_by = UserSimpleSerializer(read_only=True)
 
@@ -708,6 +793,7 @@ class StoreMappingSerializer(serializers.ModelSerializer[StoreMapping]):
             "store_title",
             "game",
             "not_a_game",
+            "same_title",
             "submitted_by",
             "status",
             "submitted_at",
@@ -716,6 +802,11 @@ class StoreMappingSerializer(serializers.ModelSerializer[StoreMapping]):
             "rejection_reason",
         )
         read_only_fields = fields
+
+    def get_same_title(self: Self, instance: StoreMapping) -> bool:
+        """Compare the store title with the titles of the mapped game in both languages."""
+        game = instance.game
+        return game is not None and is_same_title(instance.store_title, (game.title_en, game.title_pl))
 
 
 class StoreMappingCreateSerializer(serializers.ModelSerializer[StoreMapping]):
@@ -752,6 +843,32 @@ class StoreMappingRejectSerializer(serializers.Serializer[Any]):
         allow_blank=True,
         default="",
         help_text="Optional reason for the rejection.",
+    )
+
+
+class StoreMappingBulkReviewSerializer(StoreMappingRejectSerializer):
+    """A serializer for an admin accepting or rejecting several store mappings at once."""
+
+    ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        allow_empty=False,
+        max_length=100,
+        help_text="The mappings to review.",
+    )
+    decision = serializers.ChoiceField(
+        choices=[StoreMapping.Status.ACCEPTED, StoreMapping.Status.REJECTED],
+        help_text="What to do with all of them.",
+    )
+
+
+class StoreMappingBulkReviewResponseSerializer(serializers.Serializer[Any]):
+    """A serializer for the outcome of a bulk review of store mappings."""
+
+    reviewed = serializers.IntegerField(help_text="How many of the mappings are now accepted or rejected.")
+    skipped = serializers.IntegerField(
+        help_text=(
+            "How many were left alone: no longer pending, or, when accepting, mapping one store id to different games."
+        ),
     )
 
 

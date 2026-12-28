@@ -2,13 +2,12 @@
 
 from typing import Any
 
-from django.db import transaction
-from django.db.models import Avg, Count, Sum
 from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
 
 from game_list.game_list.metrics import Metrics
 from game_list.games.models import Game, GameList, GameStats
+from game_list.games.stats import refresh_game_stats
 
 
 @receiver(post_save, sender=Game)
@@ -42,21 +41,4 @@ def update_game_stats(
     **kwargs: Any,  # noqa: ARG001, ANN401
 ) -> None:
     """Update GameStats when a GameList is modified."""
-    game = instance.game
-
-    with transaction.atomic():
-        stats, _ = GameStats.objects.get_or_create(game=game)
-
-        # Calculate aggregates
-        aggregates = GameList.objects.filter(game=game).aggregate(
-            total_score=Sum("score"),
-            count_score=Count("score"),
-            avg_score=Avg("score"),
-            total_members=Count("id"),
-        )
-
-        stats.score_sum = aggregates["total_score"] or 0
-        stats.score_count = aggregates["count_score"] or 0
-        stats.average_score = aggregates["avg_score"] or 0.0
-        stats.members_count = aggregates["total_members"] or 0
-        stats.save()
+    refresh_game_stats([instance.game_id])

@@ -4,38 +4,49 @@ import logging
 
 from celery import shared_task
 from django.core.management import call_command
+from django.db import transaction
 
 from game_list.games.models import GameStats
 
 logger = logging.getLogger(__name__)
 
 
+# How many "average" votes every game starts with in the ranking. It keeps a game with a single 10
+# from outranking games that many people scored highly; its effect fades as real scores come in.
+RANKING_PRIOR_VOTES = 5
+
+
 @shared_task
 def recalculate_ranks() -> None:
-    """Recalculate rank_position and popularity for all games."""
-    stats_qs = GameStats.objects.all()
-    stats_list = list(stats_qs)
+    """Recalculate rank_position and popularity.
 
-    # Calculate Rank Position (by average_score desc)
-    # Note: This is a simple rank (1, 2, 3...). Ties get arbitrary order here unless we sort by second key.
-    # To match 'DenseRank' or 'Rank' behavior with Python is doable but 'enumerate' gives unique ranks.
-    stats_list.sort(key=lambda x: (x.average_score or 0, x.game_id), reverse=True)
+    Only games somebody scored get a `rank_position`, and only games on somebody's list get a `popularity`;
+    for the others both stay null, because a position among unscored games would mean nothing.
+    """
+    scored = list(GameStats.objects.filter(score_count__gt=0))
+    total_score = sum(stat.score_sum for stat in scored)
+    total_votes = sum(stat.score_count for stat in scored)
+    mean_score = total_score / total_votes if total_votes else 0
 
-    # Create a list to hold updates to avoid race conditions if we were partial,
-    # but here we update everything.
-    for i, stat in enumerate(stats_list, start=1):
-        stat.rank_position = i
+    def weighted_score(stat: GameStats) -> float:
+        """Average score pulled towards the mean of all scores while the game has few votes."""
+        return (stat.score_sum + RANKING_PRIOR_VOTES * mean_score) / (stat.score_count + RANKING_PRIOR_VOTES)
 
-    # Calculate Popularity (by members_count desc)
-    stats_list.sort(key=lambda x: (x.members_count, x.game_id), reverse=True)
+    scored.sort(key=lambda stat: (-weighted_score(stat), -stat.score_count, stat.game_id))
+    for position, stat in enumerate(scored, start=1):
+        stat.rank_position = position
 
-    for i, stat in enumerate(stats_list, start=1):
-        stat.popularity = i
+    listed = list(GameStats.objects.filter(members_count__gt=0).order_by("-members_count", "game_id"))
+    for position, stat in enumerate(listed, start=1):
+        stat.popularity = position
 
-    # Batch update
-    GameStats.objects.bulk_update(stats_list, ["rank_position", "popularity"], batch_size=1000)
+    with transaction.atomic():
+        GameStats.objects.filter(score_count=0, rank_position__isnull=False).update(rank_position=None)
+        GameStats.objects.filter(members_count=0, popularity__isnull=False).update(popularity=None)
+        GameStats.objects.bulk_update(scored, ["rank_position"], batch_size=1000)
+        GameStats.objects.bulk_update(listed, ["popularity"], batch_size=1000)
 
-    logger.info("Recalculated ranks and popularity for %d games.", len(stats_list))
+    logger.info("Recalculated ranks for %d games and popularity for %d games.", len(scored), len(listed))
 
 
 @shared_task
