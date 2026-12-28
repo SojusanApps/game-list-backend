@@ -11,3 +11,13 @@ def normalize_title(value: str) -> str:
     value = value.lower()
     value = re.sub(r"[^a-z0-9\s]", " ", value)
     return re.sub(r"\s+", " ", value).strip()
+
+
+def title_key(value: str) -> str:
+    """Return the letters and digits of a title in any script, for telling whether two titles are the same.
+
+    `normalize_title` drops everything that is not Latin, so on its own it takes two different titles that share only
+    a number for the same one.
+    """
+    value = unicodedata.normalize("NFD", value.casefold())
+    return " ".join("".join(c if c.isalnum() else " " for c in value if unicodedata.category(c) != "Mn").split())

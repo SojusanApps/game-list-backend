@@ -30,7 +30,7 @@ A YouTube-hosted video (trailer, gameplay, etc.) attached to one `Game`, made of
 _Avoid_: trailer (only one kind of video), clip, media (collides with `GameMedia`)
 
 **Title Import**:
-The process by which a user imports games into their GameList from a pasted list of game titles: the user picks the correct catalogue game per title (or marks it as not found) and submits a bulk-create request. There is no dedicated title-matching endpoint; candidates come from the regular `title` filter on games. Does not create or modify game records itself.
+The process by which a user matches, by hand, the store games that could not be recognised by their store id: the user picks the correct catalogue game per store entry (or marks it as not a game) and sends all picks to the store link endpoint. The store import suggests the games that have exactly the same title; other candidates come from the regular `title` filter on games. Does not create or modify game records itself.
 _Avoid_: list import, text import, paste import, manual import
 
 **Store Mapping**:

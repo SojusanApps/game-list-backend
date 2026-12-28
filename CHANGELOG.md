@@ -17,6 +17,10 @@
 * Added `release_date`, `game_type` and `average_score` to the `game` of a collection item.
 * Added `rank` to `GET /collection/collection-items/`: the 1-based place of the item within its collection and tier. It does not depend on the filters or ordering of the list.
 * Fixed moving a collection item to a given position. An item dropped between two items with the same order went to the end, and after a bulk reorder an item moved to the top landed second. When there is no room between the neighbors, the items are now renumbered. Two games added at the same moment no longer get the same order.
+* `POST /game-lists/store-import/` now writes a whole library with a fixed number of queries instead of about ten per game. Each `unmatched` entry has a new `suggestions` list: the catalogue games with exactly the same title, without mods, DLCs and bundles, the oldest first.
+* `POST /game-lists/store-link/` now also adds games that are not on the user's list yet (as Plan to Play, owned on the store unless only wishlisted) instead of ignoring them, and returns `{added, already_added}` with status 200 instead of an empty 204. All matches are applied or none, and sending them again is safe.
+* Added `GET /game-lists/game-ids/`: the ids of all games on the authenticated user's list.
+* `GET /game-lists/` and `GET /game-lists/export/` no longer run three extra queries for every entry.
 
 ## v. [6.2.1] - 23.12.2026
 

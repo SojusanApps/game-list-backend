@@ -657,6 +657,28 @@ class StoreImportedGameSerializer(serializers.Serializer[Any]):
     game = GameReferenceSerializer(help_text="The game the entry was matched to.")
 
 
+class StoreSuggestedGameSerializer(serializers.ModelSerializer[Game]):
+    """A game suggested for a store entry, with the release date that tells games of the same title apart."""
+
+    class Meta:
+        """Meta data for the store suggested game serializer."""
+
+        model = Game
+        fields = ("id", "title", "slug", "cover_image_id", "release_date")
+
+
+class StoreUnmatchedEntrySerializer(StoreEntrySerializer):
+    """A store entry that could not be matched by its store id."""
+
+    suggestions = StoreSuggestedGameSerializer(
+        many=True,
+        help_text=(
+            "Catalogue games with exactly this title, the oldest first. One game is almost certainly the right one; "
+            "with several the user has to choose."
+        ),
+    )
+
+
 class StoreImportResponseSerializer(serializers.Serializer[Any]):
     """A serializer for the store import endpoint response."""
 
@@ -665,7 +687,7 @@ class StoreImportResponseSerializer(serializers.Serializer[Any]):
         many=True,
         help_text="Entries matched to a game that was already on the game list.",
     )
-    unmatched = StoreEntrySerializer(
+    unmatched = StoreUnmatchedEntrySerializer(
         many=True,
         help_text="Entries that could not be matched and need the title match step.",
     )
@@ -690,11 +712,11 @@ class StoreMappingRefSerializer(serializers.Serializer[Any]):
 
 
 class StoreLinkItemSerializer(StoreEntrySerializer):
-    """A store entry matched by hand to a game that is already on the user's game list."""
+    """A store entry the user matched by hand to a game."""
 
     game = serializers.PrimaryKeyRelatedField(  # type: ignore[var-annotated]
         queryset=Game.objects.all(),
-        help_text="The game on the user's list the entry was matched to.",
+        help_text="The game the entry was matched to.",
     )
 
 
@@ -702,6 +724,22 @@ class StoreLinkRequestSerializer(serializers.Serializer[Any]):
     """A serializer for the store link endpoint request body."""
 
     entries = StoreLinkItemSerializer(many=True, allow_empty=False, help_text="Matches to apply.")
+
+
+class StoreLinkResponseSerializer(serializers.Serializer[Any]):
+    """A serializer for the store link endpoint response."""
+
+    added = serializers.IntegerField(help_text="How many games were new to the list and have been added.")
+    already_added = serializers.IntegerField(help_text="How many games were on the list already.")
+
+
+class GameListGameIdsSerializer(serializers.Serializer[Any]):
+    """A serializer for the ids of the games on a user's game list."""
+
+    game_ids = serializers.ListField(
+        child=serializers.IntegerField(),
+        help_text="Ids of all games on the authenticated user's game list.",
+    )
 
 
 class StoreNotAGameRequestSerializer(serializers.Serializer[Any]):

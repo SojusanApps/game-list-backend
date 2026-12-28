@@ -71,6 +71,7 @@ from game_list.games.serializers import (
     GameListBulkCreateItemSerializer,
     GameListCompareResponseSerializer,
     GameListCreateSerializer,
+    GameListGameIdsSerializer,
     GameListSerializer,
     GameMediaSerializer,
     GameModeSerializer,
@@ -88,6 +89,7 @@ from game_list.games.serializers import (
     StoreImportRequestSerializer,
     StoreImportResponseSerializer,
     StoreLinkRequestSerializer,
+    StoreLinkResponseSerializer,
     StoreMappingCreateSerializer,
     StoreMappingRefSerializer,
     StoreMappingRejectSerializer,
@@ -99,11 +101,13 @@ from game_list.games.serializers import (
 from game_list.games.store_import import (
     StoreEntry,
     StoreLink,
+    StorePick,
     accept_mapping,
     create_accepted_mapping,
     import_entries,
-    link_listed_games,
-    submit_pending_mapping,
+    link_games,
+    submit_pending_mappings,
+    suggest_games,
 )
 from game_list.notifications.constants import NotificationCategory, NotificationVerb
 from game_list.notifications.utils import notify_send
@@ -312,7 +316,7 @@ class GameFollowViewSet(
 class GameListViewSet(ModelViewSet[GameList]):
     """A ViewSet for the GameList model."""
 
-    queryset = GameList.objects.all()
+    queryset = GameList.objects.select_related("game", "user").prefetch_related("owned_on")
     serializer_class = GameListSerializer
     permission_classes = (IsAuthenticatedOrReadOnly, IsOwner)
     filterset_class = GameListFilterSet
@@ -365,7 +369,8 @@ class GameListViewSet(ModelViewSet[GameList]):
             "games that are not on the authenticated user's game list are added as Plan to Play, unscored, with "
             "`owned_on` set to the store only for owned (not wishlisted) games. For a matched game already on the "
             "list nothing changes except that an owned game's store is appended to `owned_on`. Unmatched entries "
-            "are returned so the client can run the title match step on them. Entries a Store Mapping marks as "
+            "are returned so the client can run the title match step on them, each with the catalogue games that "
+            "have exactly the same title. Entries a Store Mapping marks as "
             "not a game are skipped and returned as `skipped`."
         ),
         request=StoreImportRequestSerializer,
@@ -385,6 +390,7 @@ class GameListViewSet(ModelViewSet[GameList]):
         with transaction.atomic():
             outcome = import_entries(entries, request.user)
 
+        suggestions = suggest_games(entry.title for entry in outcome.unmatched)
         games = Game.objects.in_bulk({game_id for _, game_id in (*outcome.imported, *outcome.already_added)})
         serializer = StoreImportResponseSerializer(
             {
@@ -402,6 +408,7 @@ class GameListViewSet(ModelViewSet[GameList]):
                         "store_id": entry.store_id,
                         "title": entry.title,
                         "wishlisted": entry.wishlisted,
+                        "suggestions": suggestions.get(entry.title, []),
                     }
                     for entry in outcome.unmatched
                 ],
@@ -420,17 +427,18 @@ class GameListViewSet(ModelViewSet[GameList]):
 
     @extend_schema(
         description=(
-            "Match store entries by hand to games that are already on the authenticated user's game list. Each "
-            "match is recorded as a pending Store Mapping of the user, and for an owned (not wishlisted) entry "
-            "the store is appended to `owned_on`. Nothing else of the game list entry changes; a game that is "
-            "not on the list is ignored."
+            "Apply the matches the authenticated user made by hand for store entries. A game that is not on their "
+            "game list is added as Plan to Play, unscored; for one already on it nothing changes except "
+            "`owned_on`. For an owned (not wishlisted) entry the store is appended to `owned_on`. Each match is "
+            "recorded as a pending Store Mapping of the user. All matches are applied or none, and sending the "
+            "same ones again is safe."
         ),
         request=StoreLinkRequestSerializer,
-        responses={204: None},
+        responses={200: StoreLinkResponseSerializer},
     )
     @action(detail=False, methods=["post"], url_path="store-link", filter_backends=[], pagination_class=None)
     def store_link(self: Self, request: Request) -> Response:
-        """Link store entries to games the user already has."""
+        """Apply the matches the user made by hand for store entries."""
         if not request.user.is_authenticated:
             return Response(status=status.HTTP_401_UNAUTHORIZED)
 
@@ -445,8 +453,8 @@ class GameListViewSet(ModelViewSet[GameList]):
             for item in serializer.validated_data["entries"]
         ]
         with transaction.atomic():
-            link_listed_games(links, request.user)
-        return Response(status=status.HTTP_204_NO_CONTENT)
+            outcome = link_games(links, request.user)
+        return Response(StoreLinkResponseSerializer(outcome).data)
 
     @extend_schema(
         description=(
@@ -467,14 +475,30 @@ class GameListViewSet(ModelViewSet[GameList]):
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         with transaction.atomic():
-            for item in serializer.validated_data["entries"]:
-                submit_pending_mapping(
-                    request.user,
-                    (item["platform"], item["store_id"]),
-                    item["store_title"],
-                    None,
-                )
+            submit_pending_mappings(
+                request.user,
+                [
+                    StorePick((item["platform"], item["store_id"]), item["store_title"], None)
+                    for item in serializer.validated_data["entries"]
+                ],
+            )
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @extend_schema(
+        description=(
+            "Return the ids of all games on the authenticated user's game list, without pagination. Use it to "
+            "mark games the user already has."
+        ),
+        responses={200: GameListGameIdsSerializer},
+    )
+    @action(detail=False, methods=["get"], url_path="game-ids", filter_backends=[], pagination_class=None)
+    def game_ids(self: Self, request: Request) -> Response:
+        """Return the ids of the games on the authenticated user's list."""
+        if not request.user.is_authenticated:
+            return Response(status=status.HTTP_401_UNAUTHORIZED)
+
+        game_ids = GameList.objects.filter(user=request.user).order_by("game_id").values_list("game_id", flat=True)
+        return Response(GameListGameIdsSerializer({"game_ids": list(game_ids)}).data)
 
     @extend_schema(
         description=(
@@ -530,14 +554,14 @@ class GameListViewSet(ModelViewSet[GameList]):
 
         with transaction.atomic():
             instances = [s.save() for s in serializers_list]
-            for instance, refs in zip(instances, store_refs, strict=True):
-                for store_ref in refs:
-                    submit_pending_mapping(
-                        cast("User", request.user),
-                        (store_ref["platform"], store_ref["store_id"]),
-                        store_ref["store_title"],
-                        instance.game,
-                    )
+            submit_pending_mappings(
+                cast("User", request.user),
+                [
+                    StorePick((ref["platform"], ref["store_id"]), ref["store_title"], instance.game_id)
+                    for instance, refs in zip(instances, store_refs, strict=True)
+                    for ref in refs
+                ],
+            )
 
         result = GameListSerializer(instances, many=True, context=self.get_serializer_context())
         return Response(result.data, status=status.HTTP_201_CREATED)

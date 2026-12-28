@@ -5,9 +5,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Q, Value
+from django.db.models.functions import Concat
 from django.utils import timezone
 
+from game_list.game_list.metrics import Metrics
 from game_list.games.models import (
     ExternalGame,
     Game,
@@ -17,6 +19,9 @@ from game_list.games.models import (
     StoreMapping,
     StorePlatform,
 )
+from game_list.games.search import MAIN_GAME_TYPE, STANDALONE_GAME_TYPES
+from game_list.games.stats import refresh_game_stats
+from game_list.games.utils import normalize_title, title_key
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -148,15 +153,77 @@ class ImportOutcome:
     skipped: list[StoreEntry]
 
 
-def _owned_media_by_game(entries: list[StoreEntry], resolved: dict[StoreKey, int]) -> dict[int, set[int]]:
-    """The `GameMedia` ids to record per matched game, from the entries the user owns (not just wishlisted)."""
+def suggest_games(titles: Iterable[str]) -> dict[str, list[Game]]:
+    """The catalogue games that carry exactly the given store title, for the titles that have any.
+
+    Only games playable on their own count, so a mod or a DLC named like its game does not make the title ambiguous.
+    Several games under one title are all returned (the oldest first): it is up to the user which one it is.
+    """
+    wanted: dict[str, list[str]] = defaultdict(list)
+    for title in set(titles):
+        if normalized := normalize_title(title):
+            wanted[normalized].append(title)
+    if not wanted:
+        return {}
+
+    # The concatenation keeps the trigram index on `search_title` out of the query: looking up many exact titles
+    # through it takes seconds, while reading the whole table once takes about 0.1 s.
+    candidates = (
+        Game.objects.annotate(exact_title=Concat("search_title", Value("")))
+        .filter(
+            Q(game_type__isnull=True) | Q(game_type__igdb_id__in=(MAIN_GAME_TYPE, *STANDALONE_GAME_TYPES)),
+            exact_title__in=list(wanted),
+        )
+        .order_by("release_date", "pk")
+    )
+    suggestions: dict[str, list[Game]] = defaultdict(list)
+    for game in candidates:
+        game_keys = {title_key(title) for title in (game.title_en, game.title_pl) if title}
+        for title in wanted[game.search_title]:
+            if title_key(title) in game_keys:
+                suggestions[title].append(game)
+    return dict(suggestions)
+
+
+def _add_to_list(owned_on: dict[int, set[int]], user: User) -> set[int]:
+    """Put the games on the user's list and append the given `GameMedia` ids to their `owned_on`.
+
+    `owned_on` has a key for every game, also when there is no media to record. A game new to the list is added as
+    plan-to-play and unscored; for one already on it nothing but `owned_on` is touched. Returns the ids of the games
+    that were new.
+    """
+    already_listed = set(GameList.objects.filter(user=user, game_id__in=owned_on).values_list("game_id", flat=True))
+    new_ids = owned_on.keys() - already_listed
+    # Bulk writes send no signals, so what the `GameList` signals do is done here, once for all games.
+    GameList.objects.bulk_create(
+        [GameList(user=user, game_id=game_id, status=GameListStatus.PLAN_TO_PLAY) for game_id in new_ids],
+        # The same game may have been added in another tab in the meantime.
+        ignore_conflicts=True,
+    )
+    owned_on_model = GameList.owned_on.through
+    owned_on_model.objects.bulk_create(
+        [
+            owned_on_model(gamelist_id=pk, gamemedia_id=media_id)
+            for pk, game_id in GameList.objects.filter(user=user, game_id__in=owned_on).values_list("pk", "game_id")
+            for media_id in owned_on[game_id]
+        ],
+        ignore_conflicts=True,
+    )
+    if new_ids:
+        refresh_game_stats(new_ids)
+        Metrics.game_lists_entries_created_total.inc(len(new_ids))
+    return new_ids
+
+
+def _owned_on(matches: Iterable[tuple[StoreEntry, int]]) -> dict[int, set[int]]:
+    """The `GameMedia` ids to record per matched game; none for a game that is only wishlisted."""
     media = game_media_ids()
-    owned_media: dict[int, set[int]] = defaultdict(set)
-    for entry in entries:
-        game_id = resolved.get(entry.key)
-        if game_id is not None and not entry.wishlisted and entry.platform in media:
-            owned_media[game_id].add(media[entry.platform])
-    return owned_media
+    owned_on: dict[int, set[int]] = {}
+    for entry, game_id in matches:
+        media_ids = owned_on.setdefault(game_id, set())
+        if not entry.wishlisted and entry.platform in media:
+            media_ids.add(media[entry.platform])
+    return owned_on
 
 
 def import_entries(entries: list[StoreEntry], user: User) -> ImportOutcome:
@@ -168,87 +235,110 @@ def import_entries(entries: list[StoreEntry], user: User) -> ImportOutcome:
     keys = {entry.key for entry in entries}
     not_a_game = _not_a_game_keys(keys, user)
     resolved = resolve_games(keys - not_a_game, user)
-    owned_media = _owned_media_by_game(entries, resolved)
+    new_ids = _add_to_list(
+        _owned_on((entry, resolved[entry.key]) for entry in entries if entry.key in resolved),
+        user,
+    )
 
-    game_lists = {gl.game_id: gl for gl in GameList.objects.filter(user=user, game_id__in=set(resolved.values()))}
-    on_list = set(game_lists)
     outcome = ImportOutcome(imported=[], already_added=[], unmatched=[], skipped=[])
     for entry in entries:
+        game_id = resolved.get(entry.key)
         if entry.key in not_a_game:
             outcome.skipped.append(entry)
-            continue
-        game_id = resolved.get(entry.key)
-        if game_id is None:
+        elif game_id is None:
             outcome.unmatched.append(entry)
-            continue
-        if game_id not in game_lists:
-            game_lists[game_id] = GameList.objects.create(
-                user=user,
-                game_id=game_id,
-                status=GameListStatus.PLAN_TO_PLAY,
-            )
-        (outcome.already_added if game_id in on_list else outcome.imported).append((entry, game_id))
-
-    for game_id, media_ids in owned_media.items():
-        if media_ids:
-            game_lists[game_id].owned_on.add(*media_ids)
+        else:
+            (outcome.imported if game_id in new_ids else outcome.already_added).append((entry, game_id))
     return outcome
 
 
 @dataclass(frozen=True)
 class StoreLink:
-    """A store entry the user matched by hand to a game that is already on their game list."""
+    """A store entry the user matched by hand to a game."""
 
     entry: StoreEntry
     game: Game
 
 
-def link_listed_games(links: list[StoreLink], user: User) -> int:
-    """Record the user's pick as a pending Store Mapping and append the store to `owned_on` of listed games.
+@dataclass(frozen=True)
+class LinkOutcome:
+    """How many games a set of hand-made matches put on the list, and how many were there already."""
 
-    Nothing else of the game list entry is touched, and a game that is not on the user's list is ignored.
-    Returns the number of links applied.
+    added: int
+    already_added: int
+
+
+def link_games(links: list[StoreLink], user: User) -> LinkOutcome:
+    """Apply the matches the user made by hand, the same way `import_entries` applies the automatic ones.
+
+    Every pick is also recorded as a pending Store Mapping. Applying the same matches again changes nothing.
     """
-    media = game_media_ids()
-    game_lists = {
-        gl.game_id: gl for gl in GameList.objects.filter(user=user, game_id__in={link.game.pk for link in links})
-    }
-    applied = 0
-    for link in links:
-        game_list = game_lists.get(link.game.pk)
-        if game_list is None:
-            continue
-        submit_pending_mapping(user, link.entry.key, link.entry.title, link.game)
-        if not link.entry.wishlisted and link.entry.platform in media:
-            game_list.owned_on.add(media[link.entry.platform])
-        applied += 1
-    return applied
+    owned_on = _owned_on((link.entry, link.game.pk) for link in links)
+    new_ids = _add_to_list(owned_on, user)
+    submit_pending_mappings(user, [StorePick(link.entry.key, link.entry.title, link.game.pk) for link in links])
+    return LinkOutcome(added=len(new_ids), already_added=len(owned_on) - len(new_ids))
 
 
 SUPERSEDED_REASON = "Superseded by mapping #%(id)s."
 REPLACED_REASON = "Another mapping was accepted for this store id (#%(id)s)."
 
 
-def submit_pending_mapping(user: User, entry: StoreKey, store_title: str, game: Game | None) -> StoreMapping | None:
-    """Record the user's own pick of a game for a store id as a pending Store Mapping.
+@dataclass(frozen=True)
+class StorePick:
+    """What the user says a store id is: a game, or not a game when `game_id` is None."""
 
-    A None game proposes the store item as not a game. Returns None when nothing needs recording: an accepted
-    mapping already knows the store id, or IGDB links it to the picked game and to no other. A previous pending
-    mapping of the same user for the same store id is replaced.
+    key: StoreKey
+    store_title: str
+    game_id: int | None
+
+
+def submit_pending_mappings(user: User, picks: Iterable[StorePick]) -> None:
+    """Record the user's own picks for store ids as pending Store Mappings.
+
+    Nothing is recorded for a pick that needs no mapping: an accepted mapping already knows the store id, or IGDB
+    links it to the picked game and to no other. A previous pending mapping of the same user for the same store id is
+    replaced, and so is an earlier pick for the same store id within `picks`.
     """
-    platform, store_id = entry
-    if StoreMapping.objects.filter(platform=platform, store_id=store_id, status=StoreMapping.Status.ACCEPTED).exists():
-        return None
-    if game is not None and _igdb_matches({entry}).get(entry) == {game.pk}:
-        return None
-    mapping, _ = StoreMapping.objects.update_or_create(
-        platform=platform,
-        store_id=store_id,
-        submitted_by=user,
-        status=StoreMapping.Status.PENDING,
-        defaults={"game": game, "not_a_game": game is None, "store_title": store_title},
+    by_key = {pick.key: pick for pick in picks}
+    if not by_key:
+        return
+    condition = Q()
+    for platform, store_id in by_key:
+        condition |= Q(platform=platform, store_id=store_id)
+    accepted = set(
+        StoreMapping.objects.filter(condition, status=StoreMapping.Status.ACCEPTED).values_list("platform", "store_id"),
     )
-    return mapping
+    igdb_matches = _igdb_matches(set(by_key))
+    pending = {
+        (mapping.platform, mapping.store_id): mapping
+        for mapping in StoreMapping.objects.filter(
+            condition,
+            submitted_by=user,
+            status=StoreMapping.Status.PENDING,
+        )
+    }
+
+    created: list[StoreMapping] = []
+    updated: list[StoreMapping] = []
+    for key, pick in by_key.items():
+        if key in accepted or (pick.game_id is not None and igdb_matches.get(key) == {pick.game_id}):
+            continue
+        mapping = pending.get(key)
+        if mapping is None:
+            mapping = StoreMapping(
+                platform=key[0],
+                store_id=key[1],
+                submitted_by=user,
+                status=StoreMapping.Status.PENDING,
+            )
+            created.append(mapping)
+        else:
+            updated.append(mapping)
+        mapping.game_id = pick.game_id
+        mapping.not_a_game = pick.game_id is None
+        mapping.store_title = pick.store_title
+    StoreMapping.objects.bulk_create(created)
+    StoreMapping.objects.bulk_update(updated, ["game", "not_a_game", "store_title"], batch_size=1000)
 
 
 def _reject_rivals(mapping: StoreMapping, admin: User) -> None:
