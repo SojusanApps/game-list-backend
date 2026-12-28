@@ -2,6 +2,12 @@
 
 > Date format is DD.MM.YYYY.
 
+## v. [6.3.1] - 28.12.2026
+
+* Fixed the IGDB import of games and companies stopping with `duplicate key value violates unique constraint "games_game_slug_key"` when IGDB gave the slug of one item to another. The new owner now gets the slug, and the previous one gets a placeholder (`<slug>--igdb-<IGDB ID>`) until IGDB sends its new slug.
+* Fixed the IGDB import skipping data after an interrupted import. It used to start from the newest change in the database, which could already come from the interrupted import. Now each kind of data has a checkpoint (new model `IGDBImportCheckpoint`, migration `0010`) that moves only after a complete import. **The first import after this update fetches everything**, because there is no checkpoint yet.
+* Fixed the IGDB import skipping single items when something changed in IGDB while the import was running.
+
 ## v. [6.3.0] - 28.12.2026
 
 * Fixed the `title` filter of `GET /games/` and `GET /game-lists/`: equally good matches came back in a random order, so pages repeated some games and left others out. Ties are now decided by game type (main games before DLCs, mods and bundles), members count, title length and ID.
