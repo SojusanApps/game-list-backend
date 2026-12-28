@@ -31,6 +31,7 @@ from game_list.games.models import (
     TranslationSuggestion,
 )
 from game_list.games.search import filter_queryset_by_title
+from game_list.games.utils import is_same_title
 
 if TYPE_CHECKING:
     from django.contrib.auth.models import AnonymousUser
@@ -524,6 +525,29 @@ class StoreMappingFilterSet(filters.FilterSet):
 
     game = filters.NumberFilter(field_name="game__id")
     submitted_by = filters.NumberFilter(field_name="submitted_by__id")
+    search = filters.CharFilter(method="filter_search")
+    # Not listed in Meta.fields, so it runs after the other filters have narrowed the mappings down.
+    same_title = filters.BooleanFilter(method="filter_same_title")
+
+    def filter_search(self, queryset: QuerySet[StoreMapping], _name: str, value: str) -> QuerySet[StoreMapping]:
+        """Find mappings by a part of the store title, the store id or the title of the mapped game."""
+        return queryset.filter(
+            Q(store_title__icontains=value)
+            | Q(store_id__icontains=value)
+            | Q(game__title_en__icontains=value)
+            | Q(game__title_pl__icontains=value),
+        )
+
+    def filter_same_title(
+        self,
+        queryset: QuerySet[StoreMapping],
+        _name: str,
+        value: bool,  # noqa: FBT001
+    ) -> QuerySet[StoreMapping]:
+        """Keep the mappings whose store title is (or is not) the title of the mapped game."""
+        titles = queryset.values_list("pk", "store_title", "game__title_en", "game__title_pl")
+        matching = [pk for pk, store_title, *game_titles in titles if is_same_title(store_title, game_titles)]
+        return queryset.filter(pk__in=matching) if value else queryset.exclude(pk__in=matching)
 
     class Meta:
         """Meta class for store mapping filter set."""

@@ -370,6 +370,33 @@ def accept_mapping(mapping: StoreMapping, admin: User) -> StoreMapping:
     return mapping
 
 
+def review_mappings(ids: Iterable[int], admin: User, *, accept: bool, rejection_reason: str = "") -> int:
+    """Accept or reject several pending mappings at once and return how many of them were reviewed.
+
+    Mappings that are not pending are left alone. So are the ones that map one store id to different
+    games when accepting: only one of them can be right, so an admin has to choose it.
+    """
+    with transaction.atomic():
+        pending = StoreMapping.objects.select_for_update().filter(pk__in=ids, status=StoreMapping.Status.PENDING)
+        if not accept:
+            return pending.update(
+                status=StoreMapping.Status.REJECTED,
+                reviewed_by=admin,
+                reviewed_at=timezone.now(),
+                rejection_reason=rejection_reason,
+            )
+        by_store_id: dict[StoreKey, list[StoreMapping]] = {}
+        for mapping in pending.order_by("id"):
+            by_store_id.setdefault((mapping.platform, mapping.store_id), []).append(mapping)
+        reviewed = 0
+        for mappings in by_store_id.values():
+            if len({mapping.game_id for mapping in mappings}) == 1:
+                # Accepting the first one closes the others, which say the same.
+                accept_mapping(mappings[0], admin)
+                reviewed += len(mappings)
+        return reviewed
+
+
 def create_accepted_mapping(
     admin: User,
     platform: str,

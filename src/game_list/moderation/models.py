@@ -1,9 +1,12 @@
 """This module contains the moderation related models."""
 
-from typing import TYPE_CHECKING, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 from django.conf import settings
+from django.contrib.postgres.aggregates import ArrayAgg
 from django.db import models, transaction
+from django.db.models import F, Window
+from django.db.models.functions import RowNumber
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from rest_framework.exceptions import ValidationError
@@ -110,6 +113,25 @@ class ModerationWarning(BaseModel):
     def __str__(self: Self) -> str:
         """String representation of the warning model."""
         return f"Warning for {self.user.username} ({self.issued_at})"
+
+
+class ReportQuerySet(models.QuerySet["Report"]):
+    """Queries on reports."""
+
+    def one_per_decision(self: Self) -> Self:
+        """Keep only the oldest report of each decision, with the IDs of all of its reports in `report_ids`.
+
+        Pending reports about the same target wait for one decision; the ones already closed together
+        share their outcome and review time.
+        """
+        decision = [
+            F(field)
+            for field in ("target_type", "reported_user", *_MODERATION_TARGET_ATTR.values(), "status", "reviewed_at")
+        ]
+        return self.annotate(
+            report_ids=Window(ArrayAgg("id"), partition_by=decision),
+            place_in_decision=Window(RowNumber(), partition_by=decision, order_by="id"),
+        ).filter(place_in_decision=1)
 
 
 class Report(BaseModel):
@@ -222,6 +244,11 @@ class Report(BaseModel):
         help_text="Optional reason given by the admin when rejecting this report.",
     )
 
+    objects = ReportQuerySet.as_manager()
+
+    # The IDs of every report of this decision, set only on the results of `one_per_decision`.
+    report_ids: list[int]
+
     class Meta(BaseModel.Meta):
         """Meta data for the report model."""
 
@@ -288,39 +315,93 @@ class Report(BaseModel):
         target.is_moderated = True
         target.save(update_fields=["is_moderated"])
 
-    def accept(self: Self, admin_user: User, *, issue_warning: bool = True) -> ModerationWarning | None:
-        """Accept this report: flag the target as moderated and, unless suppressed, issue one Warning.
+    def _target_filter(self: Self) -> dict[str, Any]:
+        """The lookups that select every report about the same thing as this one."""
+        target_attr = _MODERATION_TARGET_ATTR.get(self.target_type)
+        filters: dict[str, Any] = {"target_type": self.target_type, "reported_user": self.reported_user_id}
+        if target_attr:
+            filters[target_attr] = getattr(self, f"{target_attr}_id")
+        return filters
 
-        issue_warning=False is used only when this report is being closed as a duplicate of another
-        report/direct-moderation action that already moderated the same target moments earlier in the
-        same sweep - a target is warned once per moderation event, not once per Report naming it.
+    def _lock_pending_reports(self: Self) -> list[Report]:
+        """Lock and return every pending report about the same target, this one included.
+
+        They are locked in ID order, so two admins deciding on the same target cannot block each other.
         """
-        if self.status != ReportStatus.PENDING:
-            message = _("Only a pending report can be accepted.")
-            raise ValidationError(message)
+        return list(
+            Report.objects.select_for_update()
+            .filter(status=ReportStatus.PENDING, **self._target_filter())
+            .order_by("id"),
+        )
 
+    def _close(self: Self, reports: list[Report], status: str, admin_user: User, rejection_reason: str = "") -> None:
+        """Give all the reports of one decision the same outcome, reviewer and time."""
+        self.status = status
+        self.reviewed_by = admin_user
+        self.reviewed_at = timezone.now()
+        self.rejection_reason = rejection_reason
+        Report.objects.filter(pk__in=[report.pk for report in reports]).update(
+            status=self.status,
+            reviewed_by=self.reviewed_by,
+            reviewed_at=self.reviewed_at,
+            rejection_reason=self.rejection_reason,
+        )
+
+    def issues_warning(self: Self) -> bool:
+        """Whether accepting this report warns the reported user.
+
+        A target is warned once per moderation event, so a report filed before the target was last
+        moderated is a leftover of that event and warns nobody again.
+        """
+        return not Report.objects.filter(
+            status=ReportStatus.ACCEPTED,
+            reviewed_at__gte=self.submitted_at,
+            **self._target_filter(),
+        ).exists()
+
+    def accepting_bans_user(self: Self, warning_count: int) -> bool:
+        """Whether accepting this report is the warning that bans the reported user."""
+        return (
+            self.status == ReportStatus.PENDING
+            and not self.reported_user.is_banned
+            and not self.reported_user.is_staff
+            and warning_count + 1 >= WARNING_THRESHOLD
+            and self.issues_warning()
+        )
+
+    def _ban_at_threshold(self: Self, admin_user: User) -> bool:
+        """Ban the reported user if they have just reached the warning threshold. Staff are never banned."""
+        user = self.reported_user
+        if user.is_banned or user.is_staff or user.warnings.count() < WARNING_THRESHOLD:
+            return False
+        user.is_banned = True
+        user.banned_by = admin_user
+        user.banned_at = timezone.now()
+        user.ban_reason = f"Reached the warning threshold ({WARNING_THRESHOLD} warnings)."
+        user.save(update_fields=["is_banned", "banned_by", "banned_at", "ban_reason"])
+        return True
+
+    def accept(self: Self, admin_user: User) -> ModerationWarning | None:
+        """Accept this report: flag the target as moderated and issue one Warning.
+
+        Every other pending report about the same target is accepted with it, without another Warning -
+        a target is warned once per moderation event, not once per Report naming it.
+        """
         with transaction.atomic():
-            self._apply_moderation_flag()
+            reports = self._lock_pending_reports()
+            if self not in reports:
+                message = _("Only a pending report can be accepted.")
+                raise ValidationError(message)
 
-            self.status = ReportStatus.ACCEPTED
-            self.reviewed_by = admin_user
-            self.reviewed_at = timezone.now()
-            self.save(update_fields=["status", "reviewed_by", "reviewed_at"])
+            issue_warning = self.issues_warning()
+            self._apply_moderation_flag()
+            self._close(reports, ReportStatus.ACCEPTED, admin_user)
 
             warning = None
             newly_banned = False
             if issue_warning:
                 warning = ModerationWarning.objects.create(user=self.reported_user, report=self, issued_by=admin_user)
-
-                if not self.reported_user.is_banned and self.reported_user.warnings.count() >= WARNING_THRESHOLD:
-                    self.reported_user.is_banned = True
-                    self.reported_user.banned_by = admin_user
-                    self.reported_user.banned_at = timezone.now()
-                    self.reported_user.ban_reason = f"Reached the warning threshold ({WARNING_THRESHOLD} warnings)."
-                    self.reported_user.save(
-                        update_fields=["is_banned", "banned_by", "banned_at", "ban_reason"],
-                    )
-                    newly_banned = True
+                newly_banned = self._ban_at_threshold(admin_user)
 
         if issue_warning:
             notify_send(
@@ -333,13 +414,13 @@ class Report(BaseModel):
         return warning
 
     def reject(self: Self, admin_user: User, rejection_reason: str = "") -> None:
-        """Reject this report. No flag changes, no Warning, no notification."""
-        if self.status != ReportStatus.PENDING:
-            message = _("Only a pending report can be rejected.")
-            raise ValidationError(message)
+        """Reject this report and every other pending one about the same target.
 
-        self.status = ReportStatus.REJECTED
-        self.reviewed_by = admin_user
-        self.reviewed_at = timezone.now()
-        self.rejection_reason = rejection_reason
-        self.save(update_fields=["status", "reviewed_by", "reviewed_at", "rejection_reason"])
+        No flag changes, no Warning, no notification.
+        """
+        with transaction.atomic():
+            reports = self._lock_pending_reports()
+            if self not in reports:
+                message = _("Only a pending report can be rejected.")
+                raise ValidationError(message)
+            self._close(reports, ReportStatus.REJECTED, admin_user, rejection_reason)

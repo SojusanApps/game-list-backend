@@ -138,6 +138,12 @@ class UserDetailSerializer(serializers.ModelSerializer[UserModel]):
     username = serializers.SerializerMethodField()
     email = serializers.SerializerMethodField()
     warning_count = serializers.SerializerMethodField()
+    is_banned = serializers.SerializerMethodField(
+        help_text="Whether this user is banned. Visible to staff only, null for everyone else.",
+    )
+    ban_reason = serializers.SerializerMethodField(
+        help_text="Why this user is banned. Visible to staff only, null for everyone else.",
+    )
 
     class Meta:
         """Meta data for the class."""
@@ -158,6 +164,8 @@ class UserDetailSerializer(serializers.ModelSerializer[UserModel]):
             "slug",
             "is_staff",
             "warning_count",
+            "is_banned",
+            "ban_reason",
         )
 
     def get_gravatar_url(self: Self, instance: UserModel) -> str:
@@ -179,7 +187,7 @@ class UserDetailSerializer(serializers.ModelSerializer[UserModel]):
         """Get the number of moderation warnings issued to this user.
 
         Restricted to the profile owner and staff - a public warning count would be a shaming
-        vector, the same reasoning that keeps is_banned unexposed everywhere in this feature.
+        vector, the same reasoning that exposes is_banned to staff only.
         Returns None (not 0) for other viewers, so "hidden" is never confused with "no warnings".
         """
         viewer: UserModel = self.context["request"].user
@@ -187,6 +195,16 @@ class UserDetailSerializer(serializers.ModelSerializer[UserModel]):
             return None
 
         return instance.warnings.count()
+
+    def get_is_banned(self: Self, instance: UserModel) -> bool | None:
+        """Tell staff whether the user is banned, and nobody else that the information exists."""
+        viewer: UserModel = self.context["request"].user
+        return instance.is_banned if viewer.is_staff else None
+
+    def get_ban_reason(self: Self, instance: UserModel) -> str | None:
+        """Tell staff why the user is banned."""
+        viewer: UserModel = self.context["request"].user
+        return instance.ban_reason if viewer.is_staff else None
 
     @extend_schema_field(
         inline_serializer(

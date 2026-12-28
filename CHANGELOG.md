@@ -2,7 +2,7 @@
 
 > Date format is DD.MM.YYYY.
 
-## v. [6.3.0] - 23.12.2026
+## v. [6.3.0] - 28.12.2026
 
 * Fixed the `title` filter of `GET /games/` and `GET /game-lists/`: equally good matches came back in a random order, so pages repeated some games and left others out. Ties are now decided by game type (main games before DLCs, mods and bundles), members count, title length and ID.
 * The `title` filter now understands common series abbreviations and both numeral notations, e.g. `gta 5` finds "Grand Theft Auto V".
@@ -21,6 +21,15 @@
 * `POST /game-lists/store-link/` now also adds games that are not on the user's list yet (as Plan to Play, owned on the store unless only wishlisted) instead of ignoring them, and returns `{added, already_added}` with status 200 instead of an empty 204. All matches are applied or none, and sending them again is safe.
 * Added `GET /game-lists/game-ids/`: the ids of all games on the authenticated user's list.
 * `GET /game-lists/` and `GET /game-lists/export/` no longer run three extra queries for every entry.
+* Fixed a user getting several warnings for one piece of content: accepting a report now also accepts every other pending report about the same target, and only one warning is issued. Rejecting closes them together too. A duplicate left pending from before the target was moderated no longer issues a warning.
+* Staff can no longer be banned by reaching the warning threshold.
+* Added `GET /moderation/reports/queue/` (admin only): one item per decision instead of one per report, with the other reports about the same target (`related_reports`), the page that shows the content (`target_page`), the reported user's standing and whether accepting bans them (`accepting_bans_user`).
+* The `accept`, `reject` and `direct-moderate` actions of reports also return `reported_user_warning_count` and `reported_user_is_banned`. `reject` answers 400 when `rejection_reason` is not a string of at most 500 characters.
+* Added `GET /moderation/queue-counts/` (admin only): how many reports, translation suggestions and store mappings wait for a decision.
+* Added `is_banned` and `ban_reason` to `GET /user/users/{id}/`, visible to staff only.
+* Added the `search` and `same_title` filters and the `same_title` field to `store-mappings`, and `POST /store-mappings/bulk-review/`, which accepts or rejects up to 100 mappings at once.
+* `accept` of a translation suggestion takes an optional corrected `proposed_value`.
+* `GET /moderation/reports/` and `GET /translation-suggestions/` no longer run extra queries for every row.
 
 ## v. [6.2.1] - 23.12.2026
 

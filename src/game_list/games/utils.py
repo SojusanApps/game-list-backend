@@ -2,6 +2,10 @@
 
 import re
 import unicodedata
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 def normalize_title(value: str) -> str:
@@ -11,6 +15,12 @@ def normalize_title(value: str) -> str:
     value = value.lower()
     value = re.sub(r"[^a-z0-9\s]", " ", value)
     return re.sub(r"\s+", " ", value).strip()
+
+
+def is_same_title(title: str, candidates: Iterable[str | None]) -> bool:
+    """Whether a title equals one of the candidates, ignoring case, accents and punctuation."""
+    key = title_key(title)
+    return bool(key) and any(key == title_key(candidate) for candidate in candidates if candidate)
 
 
 def title_key(value: str) -> str:

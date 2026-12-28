@@ -90,11 +90,14 @@ from game_list.games.serializers import (
     StoreImportResponseSerializer,
     StoreLinkRequestSerializer,
     StoreLinkResponseSerializer,
+    StoreMappingBulkReviewResponseSerializer,
+    StoreMappingBulkReviewSerializer,
     StoreMappingCreateSerializer,
     StoreMappingRefSerializer,
     StoreMappingRejectSerializer,
     StoreMappingSerializer,
     StoreNotAGameRequestSerializer,
+    TranslationSuggestionAcceptSerializer,
     TranslationSuggestionCreateSerializer,
     TranslationSuggestionSerializer,
 )
@@ -106,6 +109,7 @@ from game_list.games.store_import import (
     create_accepted_mapping,
     import_entries,
     link_games,
+    review_mappings,
     submit_pending_mappings,
     suggest_games,
 )
@@ -838,7 +842,7 @@ class TranslationSuggestionViewSet(
 ):
     """A ViewSet for submitting and browsing translation suggestions."""
 
-    queryset = TranslationSuggestion.objects.all()
+    queryset = TranslationSuggestion.objects.select_related("game", "submitted_by", "reviewed_by")
     permission_classes = (IsAuthenticated,)
     filterset_class = TranslationSuggestionFilterSet
 
@@ -864,13 +868,17 @@ class TranslationSuggestionViewSet(
         serializer = self.get_serializer(suggestion)
         return Response(serializer.data)
 
+    @extend_schema(request=TranslationSuggestionAcceptSerializer, responses={200: TranslationSuggestionSerializer})
     @action(
         detail=True,
         methods=["post"],
         permission_classes=[IsAdminUser],
     )
     def accept(self: Self, request: Request, pk: str | None = None) -> Response:  # noqa: ARG002
-        """Accept a pending suggestion, applying it to the game and superseding sibling suggestions."""
+        """Accept a pending suggestion, applying it to the game and superseding sibling suggestions.
+
+        A corrected `proposed_value` replaces the suggested text, on the game as well as on the suggestion.
+        """
         if not request.user.is_authenticated:
             return Response(status=status.HTTP_401_UNAUTHORIZED)
 
@@ -878,6 +886,13 @@ class TranslationSuggestionViewSet(
         if suggestion.status != TranslationSuggestion.Status.PENDING:
             message = _("Only a pending suggestion can be accepted.")
             raise ValidationError(message)
+
+        accept_serializer = TranslationSuggestionAcceptSerializer(
+            data=request.data,
+            context={"suggestion": suggestion},
+        )
+        accept_serializer.is_valid(raise_exception=True)
+        suggestion.proposed_value = accept_serializer.validated_data.get("proposed_value", suggestion.proposed_value)
 
         now = timezone.now()
         with transaction.atomic():
@@ -888,7 +903,7 @@ class TranslationSuggestionViewSet(
             suggestion.status = TranslationSuggestion.Status.ACCEPTED
             suggestion.reviewed_by = request.user
             suggestion.reviewed_at = now
-            suggestion.save(update_fields=["status", "reviewed_by", "reviewed_at"])
+            suggestion.save(update_fields=["proposed_value", "status", "reviewed_by", "reviewed_at"])
 
             TranslationSuggestion.objects.filter(
                 game=game,
@@ -950,7 +965,7 @@ class TranslationSuggestionViewSet(
     list=extend_schema(
         description=(
             "List store mappings (admin only), pending ones for review as well as accepted and rejected ones. "
-            "Filter by status, platform, store id, game or submitter."
+            "Filter by status, platform, store id, game or submitter, or search by title."
         ),
         parameters=[
             OpenApiParameter(name="id", description="Filter by exact store mapping ID."),
@@ -971,6 +986,18 @@ class TranslationSuggestionViewSet(
             OpenApiParameter(
                 name="not_a_game",
                 description="Filter mappings that mark a store item as not a game (true) or map it to a game (false).",
+            ),
+            OpenApiParameter(
+                name="search",
+                description="Search by a part of the store title, the store id or the title of the mapped game.",
+            ),
+            OpenApiParameter(
+                name="same_title",
+                description=(
+                    "Filter mappings whose store title is (true) or is not (false) the title of the mapped game, "
+                    "ignoring case, accents and punctuation."
+                ),
+                type=OpenApiTypes.BOOL,
             ),
         ],
     ),
@@ -1055,6 +1082,29 @@ class StoreMappingViewSet(GenericViewSet[StoreMapping], ListModelMixin, Retrieve
         mapping.rejection_reason = reason_serializer.validated_data["rejection_reason"]
         mapping.save(update_fields=["status", "reviewed_by", "reviewed_at", "rejection_reason"])
         return Response(self._serialize(mapping))
+
+    @extend_schema(
+        description=(
+            "Accept or reject up to 100 pending store mappings at once, with the same effects as doing it one by "
+            "one. Mappings that are no longer pending are skipped, and so are the ones that map one store id to "
+            "different games when accepting."
+        ),
+        request=StoreMappingBulkReviewSerializer,
+        responses={200: StoreMappingBulkReviewResponseSerializer},
+    )
+    @action(detail=False, methods=["post"], url_path="bulk-review")
+    def bulk_review(self: Self, request: Request) -> Response:
+        """Accept or reject several pending store mappings."""
+        serializer = StoreMappingBulkReviewSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        ids = set(serializer.validated_data["ids"])
+        reviewed = review_mappings(
+            ids,
+            cast("User", request.user),
+            accept=serializer.validated_data["decision"] == StoreMapping.Status.ACCEPTED,
+            rejection_reason=serializer.validated_data["rejection_reason"],
+        )
+        return Response({"reviewed": reviewed, "skipped": len(ids) - reviewed})
 
 
 @extend_schema_view(
