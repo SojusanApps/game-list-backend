@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from io import StringIO
 from typing import Any, cast
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from django.core.management import CommandError, call_command
@@ -40,6 +40,7 @@ from game_list.games.models import (
     GameStatus,
     GameType,
     Genre,
+    IGDBImportCheckpoint,
     Platform,
     PlayerPerspective,
 )
@@ -105,7 +106,7 @@ def test_handle_dispatches_single_import_type_with_import_all_false_by_default()
         patch("game_list.games.management.commands.import_data_from_igdb.time.sleep"),
     ):
         call_command("import_data_from_igdb", "platforms")
-    mock_import.assert_called_once_with(import_all=False, import_start_timestamp=ANY)
+    mock_import.assert_called_once_with(import_all=False)
 
 
 @pytest.mark.django_db()
@@ -117,7 +118,7 @@ def test_handle_passes_import_all_true_when_all_flag_is_set() -> None:
         patch("game_list.games.management.commands.import_data_from_igdb.time.sleep"),
     ):
         call_command("import_data_from_igdb", "genres", "--all")
-    mock_import.assert_called_once_with(import_all=True, import_start_timestamp=ANY)
+    mock_import.assert_called_once_with(import_all=True)
 
 
 @pytest.mark.django_db()
@@ -446,68 +447,115 @@ def test_get_model_input_raises_for_unsupported_type(command_fixture: Command) -
 
 
 @pytest.mark.django_db()
-def test_build_query_unchanged_when_no_existing_rows(command_fixture: Command) -> None:
-    """`_build_query` leaves the query untouched when the target model has no rows yet."""
-    query = command_fixture._build_query(  # noqa: SLF001
-        "fields name, updated_at;",
-        Genre,
-        import_all=False,
-        import_start_timestamp=None,
-    )
-    assert query == "fields name, updated_at;"
-
-
-@pytest.mark.django_db()
-def test_build_query_adds_last_updated_clause_when_row_exists_and_not_import_all(command_fixture: Command) -> None:
-    """`_build_query` adds an `updated_at >` clause scoped to the max `igdb_updated_at` already stored."""
+def test_build_query_fetches_everything_without_a_complete_import(command_fixture: Command) -> None:
+    """Rows left by an interrupted import do not narrow the query: only a complete import does."""
     baker.make(Genre, igdb_updated_at=datetime(2024, 1, 1, tzinfo=UTC))
-    query = command_fixture._build_query(  # noqa: SLF001
-        "fields name, updated_at;",
-        Genre,
-        import_all=False,
-        import_start_timestamp=None,
-    )
-    expected_ts = int(datetime(2024, 1, 1, tzinfo=UTC).timestamp())
-    assert query == f"fields name, updated_at; where updated_at > {expected_ts};"
+    baker.make(IGDBImportCheckpoint, endpoint="platforms", imported_until=datetime(2024, 1, 1, tzinfo=UTC))
+    query = command_fixture._build_query("fields name;", IGDBEndpoints.GENRES, import_all=False)  # noqa: SLF001
+    assert query == "fields name;"
 
 
 @pytest.mark.django_db()
-def test_build_query_ignores_last_updated_clause_when_import_all(command_fixture: Command) -> None:
-    """`_build_query` skips the last-updated clause entirely when `import_all=True`."""
-    baker.make(Genre, igdb_updated_at=datetime(2024, 1, 1, tzinfo=UTC))
-    query = command_fixture._build_query(  # noqa: SLF001
-        "fields name, updated_at;",
-        Genre,
-        import_all=True,
-        import_start_timestamp=None,
-    )
-    assert query == "fields name, updated_at;"
+def test_build_query_starts_from_the_last_complete_import(command_fixture: Command) -> None:
+    """The query starts from the endpoint's checkpoint, also when a newer row is already stored."""
+    baker.make(Genre, igdb_updated_at=datetime(2025, 1, 1, tzinfo=UTC))
+    imported_until = datetime(2024, 1, 1, tzinfo=UTC)
+    baker.make(IGDBImportCheckpoint, endpoint="genres", imported_until=imported_until)
+    query = command_fixture._build_query("fields name;", IGDBEndpoints.GENRES, import_all=False)  # noqa: SLF001
+    assert query == f"fields name; where updated_at >= {int(imported_until.timestamp())};"
 
 
 @pytest.mark.django_db()
-def test_build_query_adds_start_timestamp_clause(command_fixture: Command) -> None:
-    """`_build_query` adds an `updated_at <=` clause bounding the import to `import_start_timestamp`."""
-    query = command_fixture._build_query(  # noqa: SLF001
-        "fields name, updated_at;",
-        Genre,
-        import_all=False,
-        import_start_timestamp=1_700_000_000,
-    )
-    assert query == "fields name, updated_at; where updated_at <= 1700000000;"
+def test_build_query_ignores_the_checkpoint_when_import_all(command_fixture: Command) -> None:
+    """`import_all=True` fetches everything, whatever the checkpoint says."""
+    baker.make(IGDBImportCheckpoint, endpoint="genres", imported_until=datetime(2024, 1, 1, tzinfo=UTC))
+    query = command_fixture._build_query("fields name;", IGDBEndpoints.GENRES, import_all=True)  # noqa: SLF001
+    assert query == "fields name;"
+
+
+# --- checkpoints -----------------------------------------------------------------------------------
+
+OLD_CHECKPOINT = datetime(2024, 1, 1, tzinfo=UTC)
+
+
+def _run_import(*what_to_import: str, batches: dict[str, Any]) -> dict[str, str]:
+    """Run the command with the given batches per endpoint and return the query sent to each endpoint."""
+    queries: dict[str, str] = {}
+
+    def iter_all_objects(endpoint: IGDBEndpoints, query: str) -> Any:  # noqa: ANN401
+        queries[endpoint.value] = query
+        return iter(batches.get(endpoint.value, []))
+
+    with (
+        patch.object(IGDBWrapper, "get_igdb_access_token", return_value="test-token"),
+        patch.object(IGDBWrapper, "iter_all_objects", side_effect=iter_all_objects),
+        patch("game_list.games.management.commands.import_data_from_igdb.time.sleep"),
+    ):
+        call_command("import_data_from_igdb", *what_to_import, stdout=StringIO())
+    return queries
+
+
+def _interrupted(*batches: list[Any]) -> Any:  # noqa: ANN401
+    """Yield the given batches and then fail, like a lost connection to IGDB."""
+    yield from batches
+    message = "connection lost"
+    raise IGDBInteractionError(message)
 
 
 @pytest.mark.django_db()
-def test_build_query_combines_both_clauses(command_fixture: Command) -> None:
-    """`_build_query` joins the last-updated and start-timestamp clauses with `&` when both apply."""
-    baker.make(Genre, igdb_updated_at=datetime(2024, 1, 1, tzinfo=UTC))
-    query = command_fixture._build_query(  # noqa: SLF001
-        "fields name, updated_at;",
-        Genre,
-        import_all=False,
-        import_start_timestamp=1_700_000_000,
-    )
-    expected_ts = int(datetime(2024, 1, 1, tzinfo=UTC).timestamp())
-    assert query == f"fields name, updated_at; where updated_at > {expected_ts} & updated_at <= 1700000000;"
+def test_complete_import_saves_its_start_as_the_checkpoint() -> None:
+    """The checkpoint is the moment the import started, so changes made while it ran come with the next one."""
+    before = datetime.now(tz=UTC)
+    during: list[datetime] = []
+
+    def batches() -> Any:  # noqa: ANN401
+        during.append(datetime.now(tz=UTC))
+        yield [IGDBGenreResponse(id=1, updated_at=1_700_000_000, name="Action")]
+
+    _run_import("genres", batches={"genres": batches()})
+
+    checkpoint = IGDBImportCheckpoint.objects.get()
+    assert checkpoint.endpoint == "genres"
+    assert before <= checkpoint.imported_until <= during[0]
+
+
+@pytest.mark.django_db()
+def test_import_after_an_interrupted_one_skips_nothing() -> None:
+    """After an interruption the next import asks for the same changes again and completes games and relations."""
+    baker.make(IGDBImportCheckpoint, endpoint="games", imported_until=OLD_CHECKPOINT)
+    newest = _game(1, slug="base", updated_at=1_790_000_000, dlcs=[2])
+    older = _game(2, slug="dlc", updated_at=1_780_000_000)
+
+    first = _run_import("games", batches={"games": _interrupted([newest])})
+    assert IGDBImportCheckpoint.objects.get().imported_until == OLD_CHECKPOINT
+    assert set(Game.objects.values_list("igdb_id", flat=True)) == {1}
+
+    second = _run_import("games", batches={"games": [[newest], [older]]})
+
+    assert second == first
+    assert list(Game.objects.get(igdb_id=1).dlcs.values_list("igdb_id", flat=True)) == [2]
+    assert IGDBImportCheckpoint.objects.get().imported_until > OLD_CHECKPOINT
+
+
+@pytest.mark.django_db()
+def test_failed_import_keeps_the_checkpoints_of_later_ones() -> None:
+    """Games saved without their company, because companies failed, are imported again next time."""
+    for endpoint in ("genres", "companies", "games"):
+        baker.make(IGDBImportCheckpoint, endpoint=endpoint, imported_until=OLD_CHECKPOINT)
+    game = _game(1, involved_companies=[{"id": 1, "company": 402, "developer": True, "publisher": False}])
+
+    _run_import("genres", "companies", "games", batches={"companies": _interrupted(), "games": [[game]]})
+
+    assert Game.objects.get().developer is None
+    moved = IGDBImportCheckpoint.objects.filter(imported_until__gt=OLD_CHECKPOINT)
+    assert list(moved.values_list("endpoint", flat=True)) == ["genres"]
+
+    _run_import("genres", "companies", "games", batches={"companies": [[_company_response(402)]], "games": [[game]]})
+
+    developer = Game.objects.get().developer
+    assert developer is not None
+    assert developer.igdb_id == 402  # noqa: PLR2004
+    assert not IGDBImportCheckpoint.objects.filter(imported_until=OLD_CHECKPOINT).exists()
 
 
 # --- _get_company_mapping --------------------------------------------------------------------------
@@ -607,13 +655,14 @@ def test_import_data_skips_empty_batches(command_fixture: Command) -> None:
 
 @pytest.mark.django_db()
 def test_import_data_updates_existing_row_via_bulk_create_conflicts(command_fixture: Command) -> None:
-    """`_import_data` updates an existing row on conflict, and scopes the query to the last known update.
+    """`_import_data` updates an existing row on conflict, and scopes the query to the last complete import.
 
     Uses `Platform.abbreviation` (a plain, non-translated field) to verify the update mechanism itself.
     See `test_import_data_incremental_update_updates_translated_name_field` below for the translated-field
     case (`Genre.name`, `Game.title`, etc.), which goes through the `_en`-suffixed concrete column instead.
     """
     baker.make(Platform, igdb_id=101, abbreviation="OLD", igdb_updated_at=datetime(2024, 1, 1, tzinfo=UTC))
+    baker.make(IGDBImportCheckpoint, endpoint="platforms", imported_until=datetime(2024, 1, 1, tzinfo=UTC))
     updated_platform = IGDBPlatformResponse(id=101, updated_at=1_700_000_000, name="PC", abbreviation="NEW")
     mock_iter = _mock_batches(command_fixture, [[updated_platform]])
 
@@ -628,7 +677,7 @@ def test_import_data_updates_existing_row_via_bulk_create_conflicts(command_fixt
     assert Platform.objects.count() == 1
     assert Platform.objects.get(igdb_id=101).abbreviation == "NEW"
     call_kwargs = mock_iter.call_args.kwargs
-    assert "updated_at > " in call_kwargs["query"]
+    assert "updated_at >= " in call_kwargs["query"]
 
 
 @pytest.mark.django_db()
@@ -657,8 +706,9 @@ def test_import_data_incremental_update_updates_translated_name_field(command_fi
 
 
 @pytest.mark.django_db()
-def test_import_data_import_all_bypasses_last_updated_scoping(command_fixture: Command) -> None:
-    """`_import_data` omits the last-updated clause from the query when `import_all=True`."""
+def test_import_data_import_all_bypasses_the_checkpoint(command_fixture: Command) -> None:
+    """`_import_data` omits the `updated_at` clause from the query when `import_all=True`."""
+    baker.make(IGDBImportCheckpoint, endpoint="genres", imported_until=datetime(2024, 1, 1, tzinfo=UTC))
     baker.make(Genre, igdb_id=101, name_en="Old Name", igdb_updated_at=datetime(2024, 1, 1, tzinfo=UTC))
     updated_genre = IGDBGenreResponse(id=101, updated_at=1_700_000_000, name="New Name")
     mock_iter = _mock_batches(command_fixture, [[updated_genre]])
@@ -673,7 +723,7 @@ def test_import_data_import_all_bypasses_last_updated_scoping(command_fixture: C
     )
 
     call_kwargs = mock_iter.call_args.kwargs
-    assert "updated_at >" not in call_kwargs["query"]
+    assert "where" not in call_kwargs["query"]
 
 
 @pytest.mark.django_db()
@@ -711,6 +761,94 @@ def test_import_data_maps_companies_for_game_model(command_fixture: Command) -> 
 
     game = Game.objects.get(igdb_id=202)
     assert game.developer_id == dev_company.id
+
+
+# --- slugs taken over by another item ------------------------------------------------------------
+
+
+def _import_games_batches(command: Command, batches: list[list[Any]]) -> None:
+    """Run `_import_data` for games over the given batches."""
+    _mock_batches(command, batches)
+    list(
+        command._import_data(  # noqa: SLF001
+            endpoint=IGDBEndpoints.GAMES,
+            query="fields name, slug, updated_at;",
+            model=Game,
+        ),
+    )
+
+
+def _game_slugs() -> dict[int, str]:
+    """The slug of every stored game, by IGDB id."""
+    return dict(Game.objects.values_list("igdb_id", "slug"))
+
+
+@pytest.mark.django_db()
+def test_import_data_gives_slug_to_new_game_when_stale_game_holds_it(command_fixture: Command) -> None:
+    """A game IGDB no longer sends (e.g. a removed duplicate) gives its slug up and is otherwise kept."""
+    stale = baker.make(Game, igdb_id=301, slug="naraku", title_en="Naraku")
+
+    _import_games_batches(command_fixture, [[_game(302, name="Naraku", slug="naraku")]])
+
+    assert _game_slugs() == {301: "naraku--igdb-301", 302: "naraku"}
+    assert Game.objects.get(igdb_id=301).pk == stale.pk
+
+
+@pytest.mark.django_db()
+def test_import_data_swaps_slugs_within_one_batch(command_fixture: Command) -> None:
+    """Two games that exchanged their slugs in IGDB both end up with their new slug."""
+    baker.make(Game, igdb_id=301, slug="naraku")
+    baker.make(Game, igdb_id=302, slug="naraku-2")
+
+    _import_games_batches(command_fixture, [[_game(301, slug="naraku-2"), _game(302, slug="naraku")]])
+
+    assert _game_slugs() == {301: "naraku-2", 302: "naraku"}
+
+
+@pytest.mark.django_db()
+def test_import_data_moves_slug_when_previous_holder_comes_in_a_later_batch(command_fixture: Command) -> None:
+    """The previous holder of a slug gets its own new slug once its batch arrives."""
+    baker.make(Game, igdb_id=302, slug="naraku")
+
+    _import_games_batches(command_fixture, [[_game(301, slug="naraku")], [_game(302, slug="naraku-2")]])
+
+    assert _game_slugs() == {301: "naraku", 302: "naraku-2"}
+
+
+@pytest.mark.django_db()
+def test_import_data_same_slug_twice_in_one_batch_goes_to_latest_update(command_fixture: Command) -> None:
+    """When one batch has two games with the same slug, the most recently updated one keeps it."""
+    _import_games_batches(
+        command_fixture,
+        [[_game(301, slug="naraku", updated_at=1_700_000_005), _game(302, slug="naraku", updated_at=1_700_000_000)]],
+    )
+
+    assert _game_slugs() == {301: "naraku", 302: "naraku--igdb-302"}
+
+
+@pytest.mark.django_db()
+def test_import_data_keeps_placeholder_slug_within_the_column_limit(command_fixture: Command) -> None:
+    """The slug given to the previous holder is shortened to fit the column."""
+    long_slug = "a" * 512
+    baker.make(Game, igdb_id=301, slug=long_slug)
+
+    _import_games_batches(command_fixture, [[_game(302, slug=long_slug)]])
+
+    slugs = _game_slugs()
+    assert slugs[302] == long_slug
+    assert len(slugs[301]) == 512  # noqa: PLR2004
+    assert slugs[301].endswith("--igdb-301")
+
+
+@pytest.mark.django_db()
+def test_import_companies_gives_slug_to_new_company_when_stale_company_holds_it(command_fixture: Command) -> None:
+    """Companies have a unique slug too, so they follow the same rule as games."""
+    baker.make(Company, igdb_id=401, slug="cd-projekt")
+    _mock_batches(command_fixture, [[_company_response(402)]])
+
+    command_fixture.import_companies()
+
+    assert dict(Company.objects.values_list("igdb_id", "slug")) == {401: "cd-projekt--igdb-401", 402: "cd-projekt"}
 
 
 # --- import_games (batching + relations) ---------------------------------------------------------
