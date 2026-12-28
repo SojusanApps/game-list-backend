@@ -602,6 +602,22 @@ msgstr "mapowanie sklepu"
 msgid "store mappings"
 msgstr "mapowania sklepów"
 
+#: src/game_list/games/models.py
+msgid "endpoint"
+msgstr "endpoint"
+
+#: src/game_list/games/models.py
+msgid "imported until"
+msgstr "zaimportowano do"
+
+#: src/game_list/games/models.py
+msgid "IGDB import checkpoint"
+msgstr "punkt kontrolny importu z IGDB"
+
+#: src/game_list/games/models.py
+msgid "IGDB import checkpoints"
+msgstr "punkty kontrolne importu z IGDB"
+
 #: src/game_list/games/models.py:744
 msgid "title"
 msgstr "tytuł"

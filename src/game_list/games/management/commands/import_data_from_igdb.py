@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, cast
 
 from django.core.management.base import BaseCommand, CommandParser
-from django.db.models import Max
+from django.db import transaction
 
 from game_list.games.management.commands._igdb_wrapper import (
     IGDBApiResponse,
@@ -38,13 +38,14 @@ from game_list.games.models import (
     GameStatus,
     GameType,
     Genre,
+    IGDBImportCheckpoint,
     Platform,
     PlayerPerspective,
 )
 from game_list.games.utils import normalize_title
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
 
 ModelType = TypeVar(
@@ -118,7 +119,7 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
         parser.add_argument(
             "--all",
             action="store_true",
-            help="Import all data from the beginning, ignoring the last update time.",
+            help="Import all data from the beginning, ignoring the last complete import.",
         )
 
     @staticmethod
@@ -288,28 +289,23 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
 
         return model_input
 
-    def _build_query(
-        self: Self,
-        query: str,
-        model: type[ModelType],
-        *,
-        import_all: bool,
-        import_start_timestamp: int | None,
-    ) -> str:
-        """Build the query string with appropriate time bounds."""
-        last_updated_at = model.objects.aggregate(max_updated_at=Max("igdb_updated_at"))["max_updated_at"]
+    @staticmethod
+    def _build_query(query: str, endpoint: IGDBEndpoints, *, import_all: bool) -> str:
+        """Narrow the query down to what changed in IGDB since the last complete import of the endpoint.
 
-        where_clauses = []
-        if last_updated_at and not import_all:
-            timestamp = int(last_updated_at.timestamp())
-            where_clauses.append(f"updated_at > {timestamp}")
+        The newest `igdb_updated_at` in the database says nothing about completeness, because items come sorted by ID
+        and an interrupted import leaves some of the newest changes saved and others not. Without a complete import
+        everything is fetched.
 
-        if import_start_timestamp:
-            where_clauses.append(f"updated_at <= {import_start_timestamp}")
-
-        if where_clauses:
-            return f"{query} where {' & '.join(where_clauses)};"
-        return query
+        There is no upper limit on `updated_at`: an item changed during the import would drop out of the results and
+        move the following pages, so other items would be skipped.
+        """
+        if import_all:
+            return query
+        checkpoint = IGDBImportCheckpoint.objects.filter(endpoint=endpoint.value).first()
+        if checkpoint is None:
+            return query
+        return f"{query} where updated_at >= {int(checkpoint.imported_until.timestamp())};"
 
     def _get_company_mapping(self: Self, unique_data_from_igdb: list[IGDBObject]) -> dict[int, Company]:
         """Get the mapping of IGDB company IDs to local Company objects for a batch of games."""
@@ -323,7 +319,46 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             return {company.igdb_id: company for company in Company.objects.filter(igdb_id__in=company_ids)}
         return {}
 
-    def _import_data(  # noqa: PLR0913
+    @staticmethod
+    def _placeholder_slug(slug: str, igdb_id: int) -> str:
+        """Get the slug for an item whose own slug now belongs to another item."""
+        suffix = f"--igdb-{igdb_id}"
+        max_length = Game._meta.get_field("slug").max_length or 0  # noqa: SLF001
+        return f"{slug[: max_length - len(suffix)]}{suffix}"
+
+    def _release_taken_slugs(self: Self, model: type[Game | Company], items: Sequence[Game | Company]) -> None:
+        """Make sure that no other row holds a slug of the given items, which are about to be saved.
+
+        IGDB can hand a slug over to another item, e.g. after removing a duplicate. The previous holder may come
+        later in the import or never, and the upsert only resolves conflicts on `igdb_id`, so it would fail on
+        the unique slug. The previous holder gets a placeholder until IGDB sends its new slug.
+
+        Args:
+            model (type[Game | Company]): The model of the items.
+            items (Sequence[Game | Company]): The unsaved items of one batch. Changed in place when several of
+                them have the same slug: only the most recently updated one keeps it.
+        """
+        owners: dict[str, int] = {}
+        oldest_update = datetime.min.replace(tzinfo=UTC)
+        for item in sorted(items, key=lambda item: item.igdb_updated_at or oldest_update, reverse=True):
+            if owners.setdefault(item.slug, item.igdb_id) != item.igdb_id:
+                item.slug = self._placeholder_slug(item.slug, item.igdb_id)
+
+        # `Any`, because the manager of a union of models accepts the rows of neither of them.
+        manager: Any = model.objects
+        previous_holders = [
+            row for row in manager.filter(slug__in=owners).only("igdb_id", "slug") if owners[row.slug] != row.igdb_id
+        ]
+        for row in previous_holders:
+            placeholder = self._placeholder_slug(row.slug, row.igdb_id)
+            self.stdout.write(
+                f"Slug '{row.slug}' moved from {model.__name__} {row.igdb_id} to {owners[row.slug]} (IGDB IDs), "
+                f"the previous one is now '{placeholder}'.",
+            )
+            row.slug = placeholder
+        manager.bulk_update(previous_holders, ["slug"])
+
+    def _import_data(
         self: Self,
         endpoint: IGDBEndpoints,
         query: str,
@@ -331,7 +366,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
         extra_mappings: dict[str, dict[int, Any]] | None = None,
         *,
         import_all: bool = False,
-        import_start_timestamp: int | None = None,
     ) -> Iterator[tuple[list[ModelType], IGDBApiResponse]]:
         """Import data from the IGDB database to the application database.
 
@@ -340,14 +374,13 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             query (str): The query string for the IGDB API.
             model (type[ModelType]): The Django model class to map the IGDB data to.
             extra_mappings (dict[str, dict[int, Any]] | None): Extra mappings for model creation.
-            import_all (bool): Whether to import all data ignoring last update time.
-            import_start_timestamp (int | None): The timestamp when the import process started.
+            import_all (bool): Whether to import all data ignoring the last complete import.
 
         Yields:
             Iterator[tuple[list[ModelType], IGDBApiResponse]]: A generator yielding a tuple containing
             a list of created model instances and the raw IGDB API response data for each batch.
         """
-        query = self._build_query(query, model, import_all=import_all, import_start_timestamp=import_start_timestamp)
+        query = self._build_query(query, endpoint, import_all=import_all)
 
         self.stdout.write(f"Fetching data from IGDB endpoint: {endpoint.value}, query: {query}")
 
@@ -384,17 +417,22 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
                     game_obj.search_title = " ".join(sorted(parts))
                 update_fields.add("search_title")
 
-            yield (
-                model.objects.bulk_create(
+            with transaction.atomic():
+                if model is Game or model is Company:
+                    self._release_taken_slugs(
+                        cast("type[Game | Company]", model),
+                        cast("Sequence[Game | Company]", data_to_import),
+                    )
+                saved_items = model.objects.bulk_create(
                     data_to_import,
                     update_conflicts=True,
                     unique_fields=["igdb_id"],
                     update_fields=list(update_fields),
-                ),
-                unique_data_from_igdb,
-            )
+                )
 
-    def import_games(self: Self, *, import_all: bool = False, import_start_timestamp: int | None = None) -> None:
+            yield saved_items, unique_data_from_igdb
+
+    def import_games(self: Self, *, import_all: bool = False) -> None:
         """Import games from the IGDB database to the application database."""
         genre_igdb_to_db_mapping = {genre.igdb_id: genre.id for genre in Genre.objects.all()}
         platform_igdb_to_db_mapping = {platform.igdb_id: platform.id for platform in Platform.objects.all()}
@@ -443,7 +481,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             model=Game,
             extra_mappings=extra_mappings,
             import_all=import_all,
-            import_start_timestamp=import_start_timestamp,
         ):
             total_imported_games += len(imported_games)
             # `bulk_create` sends no signals, so the stats every game needs are created here.
@@ -628,7 +665,7 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
 
             self.stdout.write(f"Game {field} m2m relations - finished.")
 
-    def import_companies(self: Self, *, import_all: bool = False, import_start_timestamp: int | None = None) -> None:
+    def import_companies(self: Self, *, import_all: bool = False) -> None:
         """Import companies from the IGDB database to the application database."""
         total_companies = 0
         for created_companies, _ in self._import_data(
@@ -636,7 +673,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             query="fields name, slug, logo.image_id, updated_at;",
             model=Company,
             import_all=import_all,
-            import_start_timestamp=import_start_timestamp,
         ):
             total_companies += len(created_companies)
 
@@ -646,7 +682,7 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             ),
         )
 
-    def import_genres(self: Self, *, import_all: bool = False, import_start_timestamp: int | None = None) -> None:
+    def import_genres(self: Self, *, import_all: bool = False) -> None:
         """Import genres from the IGDB database to the application database."""
         total_genres = 0
         for created_genres, _ in self._import_data(
@@ -654,7 +690,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             query=self.NAME_UPDATED_AT_QUERY,
             model=Genre,
             import_all=import_all,
-            import_start_timestamp=import_start_timestamp,
         ):
             total_genres += len(created_genres)
 
@@ -664,7 +699,7 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             ),
         )
 
-    def import_platforms(self: Self, *, import_all: bool = False, import_start_timestamp: int | None = None) -> None:
+    def import_platforms(self: Self, *, import_all: bool = False) -> None:
         """Import platforms from the IGDB database to the application database."""
         total_platforms = 0
         for created_platforms, _ in self._import_data(
@@ -672,7 +707,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             query="fields abbreviation, name, updated_at;",
             model=Platform,
             import_all=import_all,
-            import_start_timestamp=import_start_timestamp,
         ):
             total_platforms += len(created_platforms)
 
@@ -682,7 +716,7 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             ),
         )
 
-    def import_game_modes(self: Self, *, import_all: bool = False, import_start_timestamp: int | None = None) -> None:
+    def import_game_modes(self: Self, *, import_all: bool = False) -> None:
         """Import game modes from the IGDB database."""
         total_items = 0
         for created_items, _ in self._import_data(
@@ -690,7 +724,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             query=self.NAME_UPDATED_AT_QUERY,
             model=GameMode,
             import_all=import_all,
-            import_start_timestamp=import_start_timestamp,
         ):
             total_items += len(created_items)
 
@@ -702,7 +735,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
         self: Self,
         *,
         import_all: bool = False,
-        import_start_timestamp: int | None = None,
     ) -> None:
         """Import player perspectives from the IGDB database."""
         total_items = 0
@@ -711,7 +743,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             query=self.NAME_UPDATED_AT_QUERY,
             model=PlayerPerspective,
             import_all=import_all,
-            import_start_timestamp=import_start_timestamp,
         ):
             total_items += len(created_items)
 
@@ -721,7 +752,7 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             ),
         )
 
-    def import_game_engines(self: Self, *, import_all: bool = False, import_start_timestamp: int | None = None) -> None:
+    def import_game_engines(self: Self, *, import_all: bool = False) -> None:
         """Import game engines from the IGDB database."""
         total_items = 0
         for created_items, _ in self._import_data(
@@ -729,7 +760,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             query=self.NAME_UPDATED_AT_QUERY,
             model=GameEngine,
             import_all=import_all,
-            import_start_timestamp=import_start_timestamp,
         ):
             total_items += len(created_items)
 
@@ -737,7 +767,7 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             self.style.SUCCESS(f"Successfully created/updated {total_items} 'Game Engines' from the IGDB database."),
         )
 
-    def import_game_types(self: Self, *, import_all: bool = False, import_start_timestamp: int | None = None) -> None:
+    def import_game_types(self: Self, *, import_all: bool = False) -> None:
         """Import game types from the IGDB database."""
         total_items = 0
         for created_items, _ in self._import_data(
@@ -745,7 +775,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             query="fields type, updated_at;",
             model=GameType,
             import_all=import_all,
-            import_start_timestamp=import_start_timestamp,
         ):
             total_items += len(created_items)
 
@@ -757,7 +786,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
         self: Self,
         *,
         import_all: bool = False,
-        import_start_timestamp: int | None = None,
     ) -> None:
         """Import game statuses from the IGDB database."""
         total_items = 0
@@ -766,7 +794,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             query="fields status, updated_at;",
             model=GameStatus,
             import_all=import_all,
-            import_start_timestamp=import_start_timestamp,
         ):
             total_items += len(created_items)
 
@@ -778,7 +805,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
         self: Self,
         *,
         import_all: bool = False,
-        import_start_timestamp: int | None = None,
     ) -> None:
         """Import external game sources from the IGDB database."""
         total_items = 0
@@ -787,7 +813,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             query=self.NAME_UPDATED_AT_QUERY,
             model=ExternalGameSource,
             import_all=import_all,
-            import_start_timestamp=import_start_timestamp,
         ):
             total_items += len(created_items)
 
@@ -801,7 +826,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
         self: Self,
         *,
         import_all: bool = False,
-        import_start_timestamp: int | None = None,
     ) -> None:
         """Import external games from the IGDB database."""
         total_items = 0
@@ -815,7 +839,6 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
             model=ExternalGame,
             extra_mappings=extra_mappings,
             import_all=import_all,
-            import_start_timestamp=import_start_timestamp,
         ):
             total_items += len(created_items)
 
@@ -844,14 +867,24 @@ class Command(BaseCommand):  # NOSONAR(S8443) - Already inheriting from BaseComm
         }
 
         import_all = bool(options.get("all", False))
-        import_start_timestamp = int(datetime.now(tz=UTC).timestamp())
+        # Changes made in IGDB from this moment on belong to the next import.
+        import_start = datetime.now(tz=UTC)
+        any_failed = False
 
         for item in options["what_to_import"]:
             action = actions.get(item)
             if action:
                 try:
-                    action(import_all=import_all, import_start_timestamp=import_start_timestamp)
+                    action(import_all=import_all)
+                    # Items link to the ones imported before them (e.g. games to companies), and links to missing items
+                    # are left out. After a failure the later items have to be imported again to get these links.
+                    if not any_failed:
+                        IGDBImportCheckpoint.objects.update_or_create(
+                            endpoint=item,
+                            defaults={"imported_until": import_start},
+                        )
                 except Exception as e:  # noqa: BLE001
+                    any_failed = True
                     self.stdout.write(self.style.ERROR(f"Error importing {item}: {e}"))
             time.sleep(1)  # To avoid hitting IGDB rate limits
 

@@ -1,6 +1,6 @@
 """This module contains the admin models for game related data."""
 
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar, Self
 
 from django.contrib import admin
 from modeltranslation.admin import TabbedTranslationAdmin
@@ -19,11 +19,15 @@ from game_list.games.models import (
     GameStatus,
     GameType,
     Genre,
+    IGDBImportCheckpoint,
     Platform,
     PlayerPerspective,
     StoreMapping,
     TranslationSuggestion,
 )
+
+if TYPE_CHECKING:
+    from django.http import HttpRequest
 
 
 @admin.register(Company)
@@ -210,3 +214,15 @@ class StoreMappingAdmin(admin.ModelAdmin[StoreMapping]):
     raw_id_fields = ("game", "submitted_by", "reviewed_by")
     list_filter = ("platform", "status", "submitted_at")
     list_display = (*readonly_fields, "platform", "store_id", "store_title", "not_a_game", "status", *raw_id_fields)
+
+
+@admin.register(IGDBImportCheckpoint)
+class IGDBImportCheckpointAdmin(admin.ModelAdmin[IGDBImportCheckpoint]):
+    """Admin model for the IGDB import checkpoint model. Deleting a row makes the next import a full one."""
+
+    readonly_fields = ("id", "endpoint", "imported_until")
+    list_display = readonly_fields
+
+    def has_add_permission(self: Self, request: HttpRequest) -> bool:  # noqa: ARG002
+        """Checkpoints are written only by the import."""
+        return False
