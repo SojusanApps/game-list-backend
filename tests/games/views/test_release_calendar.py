@@ -8,10 +8,12 @@ from django.urls import reverse
 from model_bakery import baker
 from rest_framework import status
 
-from game_list.games.models import Game, GameStats
+from game_list.games.models import Game, GameList, GameListStatus, GameStats
 
 if TYPE_CHECKING:
     from rest_framework.test import APIClient
+
+    from game_list.users.models import User
 
 
 @pytest.fixture
@@ -42,7 +44,7 @@ def calendar_games() -> list[Game]:
 
 @pytest.mark.django_db()
 def test_release_calendar_dates_and_limit(api_client: APIClient, calendar_games: list[Game]) -> None:  # noqa: ARG001
-    """Test that calendar returns max 2 games per day ordered by stats__popularity."""
+    """Test that calendar returns max 3 games per day, the most popular (lowest popularity rank) first."""
     url = reverse("games:games-release-calendar")
 
     response = api_client.get(url, {"start_date": "2024-01-01", "end_date": "2024-01-02"})
@@ -63,13 +65,49 @@ def test_release_calendar_dates_and_limit(api_client: APIClient, calendar_games:
     assert dates_counter["2024-01-02"] == 1
     assert "2024-01-03" not in dates_counter
 
-    # Check ordering: it should order by release_date asc, popularity desc
-    assert results[0]["release_date"] == "2024-01-01"
-    # highest popularity first
-    assert results[0]["popularity"] == 30  # noqa: PLR2004
-    assert results[1]["popularity"] == 20  # noqa: PLR2004
-    assert results[2]["popularity"] == 10  # noqa: PLR2004
+    # Popularity is a rank, so the most popular game has the lowest number.
+    assert [item["popularity"] for item in results] == [10, 20, 30, 50]
     assert results[3]["release_date"] == "2024-01-02"
+    assert [item["day_total"] for item in results] == [3, 3, 3, 1]
+
+
+@pytest.mark.django_db()
+def test_release_calendar_day_total_counts_games_left_out(api_client: APIClient) -> None:
+    """The day total covers every release of the day, and unranked games give way to ranked ones."""
+    games = baker.make(Game, release_date=dt.date(2024, 5, 1), _quantity=5)
+    GameStats.objects.filter(game=games[-1]).update(members_count=1, popularity=1)
+    games[-1].platforms.add(baker.make("games.Platform", name="PlayStation 5", abbreviation="PS5"))
+
+    response = api_client.get(
+        reverse("games:games-release-calendar"),
+        {"start_date": "2024-05-01", "end_date": "2024-05-02"},
+    )
+
+    results = response.json()
+    assert [item["id"] for item in results] == [games[-1].pk, games[0].pk, games[1].pk]
+    assert {item["day_total"] for item in results} == {5}
+    assert results[0]["platforms"] == ["PS5"]
+
+
+@pytest.mark.django_db()
+def test_tracked_games_are_followed_or_planned(api_client: APIClient) -> None:
+    """`tracked` keeps followed and Plan to Play games of the requesting user, in the calendar and in the list."""
+    user: User = baker.make("users.User")
+    planned, followed, completed, _other = baker.make(Game, release_date=dt.date(2024, 5, 1), _quantity=4)
+    baker.make(GameList, user=user, game=planned, status=GameListStatus.PLAN_TO_PLAY)
+    baker.make(GameList, user=user, game=completed, status=GameListStatus.COMPLETED)
+    baker.make(GameList, game=_other, status=GameListStatus.PLAN_TO_PLAY)
+    baker.make("games.GameFollow", user=user, game=followed)
+    calendar_query = {"start_date": "2024-05-01", "end_date": "2024-05-02", "tracked": "true"}
+
+    assert api_client.get(reverse("games:games-release-calendar"), calendar_query).json() == []
+    assert api_client.get(reverse("games:games-list"), {"tracked": "true"}).json()["count"] == 0
+
+    api_client.force_authenticate(user)
+    calendar = api_client.get(reverse("games:games-release-calendar"), calendar_query).json()
+    listed = api_client.get(reverse("games:games-list"), {"tracked": "true"}).json()["results"]
+    assert {item["id"] for item in calendar} == {planned.pk, followed.pk}
+    assert {item["id"] for item in listed} == {planned.pk, followed.pk}
 
 
 @pytest.mark.django_db()

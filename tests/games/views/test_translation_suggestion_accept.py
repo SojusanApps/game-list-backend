@@ -232,3 +232,28 @@ def test_accept_notifies_submitter(
         category=NotificationCategory.TRANSLATION_SUGGESTION,
     )
     assert notification.actor == admin_user_fixture
+
+
+@pytest.mark.django_db()
+def test_accept_with_corrected_text_applies_the_correction(
+    admin_authenticated_api_client: APIClient,
+    user_fixture: UserModel,
+    game_fixture: Game,
+) -> None:
+    """A corrected text ends up on the game and on the suggestion; a too long one is refused."""
+    suggestion = TranslationSuggestion.objects.create(
+        game=game_fixture,
+        field=TranslationSuggestionField.TITLE,
+        submitted_by=user_fixture,
+        proposed_value="Wiedzmin",
+    )
+    url = reverse("games:translation-suggestions-accept", kwargs={"pk": suggestion.id})
+
+    too_long = admin_authenticated_api_client.post(url, {"proposed_value": "a" * 256}, format="json")
+    response = admin_authenticated_api_client.post(url, {"proposed_value": "Wiedźmin"}, format="json")
+
+    assert too_long.status_code == status.HTTP_400_BAD_REQUEST
+    assert response.status_code == status.HTTP_200_OK
+    assert response.data["proposed_value"] == "Wiedźmin"
+    game_fixture.refresh_from_db()
+    assert game_fixture.title_pl == "Wiedźmin"

@@ -2,6 +2,39 @@
 
 > Date format is DD.MM.YYYY.
 
+## v. [6.3.0] - 28.12.2026
+
+* Fixed the `title` filter of `GET /games/` and `GET /game-lists/`: equally good matches came back in a random order, so pages repeated some games and left others out. Ties are now decided by game type (main games before DLCs, mods and bundles), members count, title length and ID.
+* The `title` filter now understands common series abbreviations and both numeral notations, e.g. `gta 5` finds "Grand Theft Auto V".
+* Games nobody scored no longer get a `rank_position`, and games on nobody's list no longer get a `popularity` (both are returned as `0`). `rank_position` is now based on a weighted average, so a game with a single 10 does not outrank games many people scored highly. Run `just recalculate_stats` after the update, or wait for the nightly task.
+* `ordering` of `GET /games/` always puts games without a value last and breaks ties by ID.
+* `ordering` of `GET /games/` by `rank_position`, `popularity` or `created_at` (either direction) no longer sorts the whole catalogue for every page: with 400,000 games the query for one of the first pages takes a few milliseconds instead of 0.8 s. This adds four indexes on game stats (migration `0009`). The IGDB import now creates the stats row of a new game at once.
+* Fixed `GET /games/release-calendar/` picking the least popular games of each day instead of the most popular ones. Each game now also has `platforms` (short names) and `day_total` (how many games release that day in total).
+* Added the `tracked` parameter to `GET /games/` and `GET /games/release-calendar/`: only games the authenticated user follows or plans to play.
+* Added the `games` (several game IDs, comma-separated) and `friends` (only entries of the authenticated user's friends) parameters to `GET /game-lists/`.
+* Added `playtime`, `started_at` and `completed_at` to the `ordering` parameter of `GET /game-lists/`. Entries without a value always come last.
+* `GET /collection/collection-items/` now accepts the same game filters as `GET /game-lists/` (`title`, `release_date_after`, `release_date_before`, `publisher`, `developer`, `genres`, `platforms`, `game_type`, `game_status`, `game_engines`, `game_modes`, `player_perspectives`, `external_games`), and can be ordered by `title`, `release_date`, `rank_position` and `my_score` (the authenticated user's own score). Items without a value always come last, also for `-order`, and ties keep the collection's order.
+* Added `release_date`, `game_type` and `average_score` to the `game` of a collection item.
+* Added `rank` to `GET /collection/collection-items/`: the 1-based place of the item within its collection and tier. It does not depend on the filters or ordering of the list.
+* Fixed moving a collection item to a given position. An item dropped between two items with the same order went to the end, and after a bulk reorder an item moved to the top landed second. When there is no room between the neighbors, the items are now renumbered. Two games added at the same moment no longer get the same order.
+* `POST /game-lists/store-import/` now writes a whole library with a fixed number of queries instead of about ten per game. Each `unmatched` entry has a new `suggestions` list: the catalogue games with exactly the same title, without mods, DLCs and bundles, the oldest first.
+* `POST /game-lists/store-link/` now also adds games that are not on the user's list yet (as Plan to Play, owned on the store unless only wishlisted) instead of ignoring them, and returns `{added, already_added}` with status 200 instead of an empty 204. All matches are applied or none, and sending them again is safe.
+* Added `GET /game-lists/game-ids/`: the ids of all games on the authenticated user's list.
+* `GET /game-lists/` and `GET /game-lists/export/` no longer run three extra queries for every entry.
+* Fixed a user getting several warnings for one piece of content: accepting a report now also accepts every other pending report about the same target, and only one warning is issued. Rejecting closes them together too. A duplicate left pending from before the target was moderated no longer issues a warning.
+* Staff can no longer be banned by reaching the warning threshold.
+* Added `GET /moderation/reports/queue/` (admin only): one item per decision instead of one per report, with the other reports about the same target (`related_reports`), the page that shows the content (`target_page`), the reported user's standing and whether accepting bans them (`accepting_bans_user`).
+* The `accept`, `reject` and `direct-moderate` actions of reports also return `reported_user_warning_count` and `reported_user_is_banned`. `reject` answers 400 when `rejection_reason` is not a string of at most 500 characters.
+* Added `GET /moderation/queue-counts/` (admin only): how many reports, translation suggestions and store mappings wait for a decision.
+* Added `is_banned` and `ban_reason` to `GET /user/users/{id}/`, visible to staff only.
+* Added the `search` and `same_title` filters and the `same_title` field to `store-mappings`, and `POST /store-mappings/bulk-review/`, which accepts or rejects up to 100 mappings at once.
+* `accept` of a translation suggestion takes an optional corrected `proposed_value`.
+* `GET /moderation/reports/` and `GET /translation-suggestions/` no longer run extra queries for every row.
+
+## v. [6.2.1] - 23.12.2026
+
+* Updated dependencies.
+
 ## v. [6.2.0] - 04.11.2026
 
 * Added `videos` to the game detail (`GET /games/{id}/`): the YouTube videos IGDB lists for the game, as `{name, video_id}` objects in IGDB's order. They are filled by the IGDB import (videos without a `video_id` are skipped) and replaced on every import; existing games get them on their next import.

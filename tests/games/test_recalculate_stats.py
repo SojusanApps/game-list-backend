@@ -93,3 +93,32 @@ def test_recalculate_stats_also_recalculates_ranks() -> None:
     stats = GameStats.objects.get(game=game)
     assert stats.rank_position == 1
     assert stats.popularity == 1
+
+
+@pytest.mark.django_db()
+def test_recalculate_stats_leaves_unscored_and_unlisted_games_without_ranks() -> None:
+    """A game nobody scored has no rank_position and one on nobody's list has no popularity, even if stale."""
+    unlisted, unscored = baker.make(Game, _quantity=2)
+    baker.make(GameList, game=unscored, score=None, status=GameListStatus.PLAN_TO_PLAY)
+    GameStats.objects.update(rank_position=7, popularity=7)
+
+    call_command("recalculate_stats")
+
+    unlisted_stats = GameStats.objects.get(game=unlisted)
+    unscored_stats = GameStats.objects.get(game=unscored)
+    assert (unlisted_stats.rank_position, unlisted_stats.popularity) == (None, None)
+    assert (unscored_stats.rank_position, unscored_stats.popularity) == (None, 1)
+
+
+@pytest.mark.django_db()
+def test_recalculate_stats_does_not_let_a_single_ten_win() -> None:
+    """A game many people rated 9 ranks above a game with a single 10."""
+    single, proven, weak = baker.make(Game, _quantity=3)
+    baker.make(GameList, game=single, score=10, status=GameListStatus.COMPLETED)
+    baker.make(GameList, game=proven, score=9, status=GameListStatus.COMPLETED, _quantity=10)
+    baker.make(GameList, game=weak, score=4, status=GameListStatus.COMPLETED, _quantity=5)
+
+    call_command("recalculate_stats")
+
+    ranked = GameStats.objects.order_by("rank_position").values_list("game_id", flat=True)
+    assert list(ranked) == [proven.pk, single.pk, weak.pk]

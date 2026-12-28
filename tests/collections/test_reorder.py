@@ -225,30 +225,61 @@ class TestCollectionReorderItems:
         item.refresh_from_db()
         assert item.order == Decimal("1.0")
 
-    def test_reorder_item_between_items_with_equal_order_appends_to_end(
+    @pytest.mark.parametrize(
+        ("orders", "position"),
+        [
+            pytest.param(["1", "5", "5", "7"], 1, id="between-equal-orders"),
+            pytest.param(["3", "0", "1", "2"], 0, id="before-zero-left-by-bulk-reorder"),
+            pytest.param(["3", "0", "1", "2"], 1, id="after-zero-left-by-bulk-reorder"),
+            pytest.param(["3", "0.0000000001", "1", "2"], 0, id="no-room-at-the-top"),
+            pytest.param(["3", "1", "1.0000000001", "2"], 1, id="no-room-in-the-middle"),
+            pytest.param(["1", "2", None, None], 2, id="between-missing-orders"),
+            pytest.param(["1", "2", None, None], 3, id="after-missing-orders"),
+        ],
+    )
+    def test_item_lands_at_the_requested_position(
+        self,
+        authenticated_api_client: APIClient,
+        user_fixture: User,
+        orders: list[str | None],
+        position: int,
+    ) -> None:
+        """The first item lands exactly where asked, and the others keep their order among themselves."""
+        collection: Collection = baker.make("collections.Collection", user=user_fixture)
+        moving: int
+        others: list[int]
+        moving, *others = [
+            baker.make("collections.CollectionItem", collection=collection, order=order and Decimal(order)).pk
+            for order in orders
+        ]
+
+        url = reverse("collections:collections-reorder-item", kwargs={"pk": collection.pk, "item_id": moving})
+        response = authenticated_api_client.post(url, {"position": position}, format="json")
+
+        assert response.status_code == status.HTTP_200_OK
+        items = authenticated_api_client.get(
+            reverse("collections:collection-items-list"),
+            {"collection": collection.pk},
+        ).data["results"]
+        expected: list[int] = [*others[:position], moving, *others[position:]]
+        assert [item["id"] for item in items] == expected
+        assert [item["rank"] for item in items] == [1, 2, 3, 4]
+
+    def test_repeated_moves_never_run_out_of_room(
         self,
         authenticated_api_client: APIClient,
         user_fixture: User,
     ) -> None:
-        """Test that reordering between two items sharing the same order appends after the last one instead."""
+        """Every move to the top halves the first order, which must not get stuck at zero."""
         collection: Collection = baker.make("collections.Collection", user=user_fixture)
-        moving_item: CollectionItem = baker.make("collections.CollectionItem", collection=collection, order=1)
-        tied_item_a: CollectionItem = baker.make("collections.CollectionItem", collection=collection, order=5)
-        tied_item_b: CollectionItem = baker.make("collections.CollectionItem", collection=collection, order=5)
-
-        url = reverse(
-            "collections:collections-reorder-item",
-            kwargs={"pk": collection.pk, "item_id": moving_item.pk},
+        first: int
+        second: int
+        first, second = (
+            baker.make("collections.CollectionItem", collection=collection, order=order).pk for order in (1, 2)
         )
-        data = {"position": 1}
-
-        response = authenticated_api_client.post(url, data, format="json")
-
-        assert response.status_code == status.HTTP_200_OK
-        moving_item.refresh_from_db()
-        tied_item_a.refresh_from_db()
-        tied_item_b.refresh_from_db()
-        # Falls back to appending after the last tied item instead of computing a duplicate midpoint
-        assert tied_item_a.order == Decimal(5)
-        assert tied_item_b.order == Decimal(5)
-        assert moving_item.order == Decimal("6.0")
+        for _ in range(40):
+            first, second = second, first
+            url = reverse("collections:collections-reorder-item", kwargs={"pk": collection.pk, "item_id": first})
+            authenticated_api_client.post(url, {"position": 0}, format="json")
+            ids = list(collection.items.order_by("order").values_list("pk", flat=True))
+            assert ids == [first, second]

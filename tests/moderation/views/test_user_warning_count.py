@@ -92,3 +92,22 @@ def test_warning_count_is_zero_for_the_owner_of_a_user_with_no_warnings(
 
     assert response.status_code == status.HTTP_200_OK
     assert response.data["warning_count"] == 0
+
+
+@pytest.mark.django_db()
+def test_ban_visible_to_staff_only(
+    api_client: APIClient,
+    admin_user_fixture: UserModel,
+    other_user_fixture: UserModel,
+) -> None:
+    """Staff see that a user is banned and why; the banned user gets nulls, not a denial."""
+    other_user_fixture.ban(admin_user_fixture, "Spam.")
+    url = reverse("users:users-detail", kwargs={"pk": other_user_fixture.id})
+
+    api_client.force_authenticate(user=admin_user_fixture)
+    for_staff = api_client.get(url).data
+    api_client.force_authenticate(user=other_user_fixture)
+    for_owner = api_client.get(url).data
+
+    assert (for_staff["is_banned"], for_staff["ban_reason"]) == (True, "Spam.")
+    assert (for_owner["is_banned"], for_owner["ban_reason"]) == (None, None)
