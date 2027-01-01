@@ -419,43 +419,10 @@ def test_game_follow_list_stays_authenticated_only(
             "games:game-medias-list",
             "game_media_fixture",
             {
-                "count": 8,
+                "count": 17,
                 "next": None,
                 "previous": None,
-                "results": [
-                    {
-                        "id": ANY,
-                        "name": ANY,
-                    },
-                    {
-                        "id": ANY,
-                        "name": ANY,
-                    },
-                    {
-                        "id": ANY,
-                        "name": ANY,
-                    },
-                    {
-                        "id": ANY,
-                        "name": ANY,
-                    },
-                    {
-                        "id": ANY,
-                        "name": ANY,
-                    },
-                    {
-                        "id": ANY,
-                        "name": ANY,
-                    },
-                    {
-                        "id": ANY,
-                        "name": ANY,
-                    },
-                    {
-                        "id": ANY,
-                        "name": ANY,
-                    },
-                ],
+                "results": [{"id": ANY, "name": ANY}] * 17,
             },
             id="Test list endpoint for game media.",
         ),
@@ -1037,7 +1004,7 @@ def test_game_follow_update_not_allowed(
         pytest.param(
             "games:game-medias-detail",
             "game_media_fixture",
-            7,
+            16,
             "admin_authenticated_api_client",
             id="Delete the game media.",
         ),

@@ -2,6 +2,11 @@
 
 > Date format is DD.MM.YYYY.
 
+## v. [6.3.2] - 01.01.2027
+
+* Added more stores to choose from in `owned_on` (`GET /game/game-medias/`): Ubisoft Connect, EA app, Battle.net, Rockstar Games Launcher, Amazon Games, itch.io, App Store, Google Play and Meta Horizon Store (migration `0011`).
+* Added the Polish name of the "Physical copy" game media.
+
 ## v. [6.3.1] - 28.12.2026
 
 * Fixed the IGDB import of games and companies stopping with `duplicate key value violates unique constraint "games_game_slug_key"` when IGDB gave the slug of one item to another. The new owner now gets the slug, and the previous one gets a placeholder (`<slug>--igdb-<IGDB ID>`) until IGDB sends its new slug.
