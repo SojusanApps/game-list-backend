@@ -10,6 +10,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
+from django.utils import translation
 from freezegun import freeze_time
 from model_bakery import baker
 from rest_framework.test import APIClient
@@ -52,6 +53,17 @@ def django_db_setup(
     # Stop Ryuk now, while pytest's output streams are still open. Left to testcontainers' atexit hook,
     # the teardown logs from docker/urllib3 hit already-closed streams and spam "--- Logging error ---".
     Reaper.delete_instance()
+
+
+@pytest.fixture(autouse=True)
+def _default_language() -> Generator[None]:
+    """Start every test in the default language.
+
+    `LocaleMiddleware` activates the language of a request for the whole thread and never switches it back, so a test
+    sending `Accept-Language: pl` would otherwise leave Polish on for the tests that run after it.
+    """
+    with translation.override(settings.LANGUAGE_CODE):
+        yield
 
 
 @pytest.fixture
